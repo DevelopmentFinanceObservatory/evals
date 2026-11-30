@@ -879,8 +879,8 @@ def test_a_case_that_never_appears_raises_and_pushing_again_sends_only_it() -> N
 
     with pytest.raises(
         PushIncompleteError,
-        match=r"shows 1 of the 2 cases.*has not shown \['a'\] yet.*verify_pushed later.*"
-        r"pushing the run again sends them again",
+        match=r"shows 1 of the 2 cases.*has not shown \['a'\] yet\. Run verify_pushed later.*"
+        r"sends again any case Langfuse shows no item run of",
     ):
         _push(fake, _TWO_CASES)
     name = _push(fake, _TWO_CASES)
@@ -908,7 +908,8 @@ def test_an_item_run_shown_before_its_metadata_is_waited_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake = _with_items("a", "b")
-    # The first read after sending shows both item runs without their metadata.
+    # The read before sending shows nothing, then the first read after sending shows
+    # both item runs without their metadata.
     fake.hidden_reads = 1
     fake.bare_reads = 1
     sleeps: list[float] = []
@@ -917,6 +918,31 @@ def test_an_item_run_shown_before_its_metadata_is_waited_for(
     name = _push(fake, _TWO_CASES, timeout_s=60)
 
     assert len(sleeps) == 1
+    assert len(fake.runs) == 2
+    _verify(fake, _TWO_CASES, name, timeout_s=0)
+
+
+def test_item_runs_sent_that_never_show_their_metadata_raise_and_pushing_again_sends_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    # The read before sending shows nothing, then every read after sending is bare.
+    fake.hidden_reads = 1
+    fake.bare_reads = 1_000
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", lambda _: None)
+
+    with pytest.raises(
+        PushIncompleteError,
+        match=r"shows 0 of the 2 cases.*has not shown \['a', 'b'\] yet, and it shows item "
+        r"runs \['obs-\d+', 'obs-\d+'\] without the metadata a push writes.*waits for item "
+        r"runs shown without that metadata before sending",
+    ):
+        _push(fake, _TWO_CASES)
+    assert fake.score_writes == []
+
+    fake.bare_reads = 0
+    name = _push(fake, _TWO_CASES)
+
     assert len(fake.runs) == 2
     _verify(fake, _TWO_CASES, name, timeout_s=0)
 

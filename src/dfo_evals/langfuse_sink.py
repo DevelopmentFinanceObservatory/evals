@@ -390,8 +390,9 @@ def push_run(
         item_of: Maps a case id to its dataset and item.
         outputs: What the system under test returned, by case id and trial. A trial
             missing from it has no output.
-        timeout_s: How long to wait for Langfuse to show the push, cases and scores
-            together.
+        timeout_s: How long to wait for Langfuse, once before sending for item runs it
+            already holds to show their metadata, and once after sending for the cases
+            and scores together, so a push can wait up to twice ``timeout_s``.
 
     Returns:
         The experiment run name, shared by every dataset's experiment.
@@ -410,8 +411,10 @@ def push_run(
             the run's, in a dataset or item the case does not map to, or on another
             input.
         PushIncompleteError: Langfuse has not shown some cases sent within
-            ``timeout_s``. They may still appear: ``verify_pushed`` checks later. Pushing
-            the run again sends them again, so a case Langfuse was only slow to show
+            ``timeout_s``, or shows their item runs without the metadata a push writes.
+            They may still appear: ``verify_pushed`` checks later. Pushing the run again
+            waits for item runs shown without that metadata, but sends again a case
+            Langfuse shows no item run of, so a case Langfuse was only slow to show
             would get a second item run.
         PushTimeoutError: Every case appeared but some scores, or the metadata of
             some item run, did not within ``timeout_s``. Pushing the run again writes
@@ -496,9 +499,9 @@ def push_run(
     )
     # Scores need the trace and start time of each item run sent, so wait to see them.
     deadline = time.monotonic() + timeout_s
-    shown = held
+    shown, unsettled = held, []
     if pending:
-        shown, _ = _await_visible(
+        shown, _, unsettled = _await_visible(
             client=client,
             run=run,
             run_name=run_name,
@@ -525,14 +528,21 @@ def push_run(
         len(groups),
     )
     if never := [case_id for case_id in pending if case_id not in shown]:
+        bare = (
+            f", and it shows item runs {unsettled} without the metadata a push writes"
+            if unsettled
+            else ""
+        )
         raise PushIncompleteError(
             f"after {timeout_s:.0f} s Langfuse shows {len(pending) - len(never)} of the "
-            f"{len(pending)} cases sent under {run_name}; it has not shown {never} yet. "
-            "Run verify_pushed later to check them; pushing the run again sends them "
-            "again, so a case Langfuse was only slow to show would get a second item run"
+            f"{len(pending)} cases sent under {run_name}; it has not shown {never} yet"
+            f"{bare}. Run verify_pushed later to check them. Pushing the run again waits "
+            "for item runs shown without that metadata before sending, but sends again "
+            "any case Langfuse shows no item run of, so a case Langfuse was only slow to "
+            "show would get a second item run"
         )
 
-    _, missing = _await_visible(
+    _, missing, _ = _await_visible(
         client=client,
         run=run,
         run_name=run_name,
@@ -579,14 +589,15 @@ def verify_pushed(
             digests.
         PushMismatchError: Langfuse shows a case or score that differs from the run, or
             shows a case in a dataset or item it does not map to, or on another input.
-        PushTimeoutError: Langfuse still lacks a case or score after ``timeout_s``.
+        PushTimeoutError: Langfuse still lacks a case or score, or the metadata of an
+            item run, after ``timeout_s``.
     """
     by_case = _results_by_case(run)
     input_digests = _case_input_digests(by_case)
     groups = _group_cases(client=client, case_ids=list(by_case), item_of=item_of)
     _check_inputs(groups=groups, input_digests=input_digests)
     project_id = _sole_project_id(client)
-    _, missing = _await_visible(
+    _, missing, _ = _await_visible(
         client=client,
         run=run,
         run_name=run_name,
@@ -653,7 +664,7 @@ def _await_visible(
     input_digests: Mapping[str, str],
     timeout_s: float,
     cases_only: bool = False,
-) -> tuple[dict[str, _ItemRun], list[str]]:
+) -> tuple[dict[str, _ItemRun], list[str], list[str]]:
     """Read Langfuse back until it shows every case and score of a run, or time runs out.
 
     With ``cases_only``, wait only for every case, not for its scores. An item run shown
@@ -661,8 +672,9 @@ def _await_visible(
     reach the read-back after the item run does.
 
     Returns:
-        The item runs Langfuse shows by case id, and a description of each case, score
-        and item run it still lacks, empty when it shows everything.
+        The item runs Langfuse shows by case id, a description of each case, score
+        and item run it still lacks, empty when it shows everything, and the ids of
+        item runs it still shows without the metadata a push writes.
 
     Raises:
         PushMismatchError: Langfuse shows a case or score that differs from the run, or
@@ -694,10 +706,10 @@ def _await_visible(
         ) + [f"metadata of item run {item_run_id}" for item_run_id in unsettled]
         if not missing:
             logger.info("%s: Langfuse shows all %d cases", run_name, len(by_case))
-            return held, []
+            return held, [], []
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return held, missing
+            return held, missing, unsettled
         time.sleep(min(_POLL_INTERVAL_S, remaining))
 
 
