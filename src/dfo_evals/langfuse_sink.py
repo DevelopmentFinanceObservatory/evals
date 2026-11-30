@@ -542,7 +542,7 @@ def push_run(
             "show would get a second item run"
         )
 
-    _, missing, _ = _await_visible(
+    _, missing, unsettled = _await_visible(
         client=client,
         run=run,
         run_name=run_name,
@@ -552,10 +552,16 @@ def push_run(
         timeout_s=max(0.0, deadline - time.monotonic()),
     )
     if missing:
+        bare = (
+            f"; it also waits for item runs {unsettled} to show their metadata and sends "
+            "nothing until they do"
+            if unsettled
+            else ""
+        )
         raise PushTimeoutError(
             f"after {timeout_s:.0f} s Langfuse lacks, under {run_name}: {'; '.join(missing)}; "
-            "pushing the run again writes them again under the same ids, so a score that "
-            "was only slow is overwritten, not duplicated"
+            "pushing the run again writes the scores again under the same ids, so a score "
+            f"that was only slow is overwritten, not duplicated{bare}"
         )
     return run_name
 

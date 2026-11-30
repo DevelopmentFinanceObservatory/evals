@@ -799,7 +799,7 @@ def test_a_push_whose_scores_were_lost_raises_and_pushing_again_fills_them() -> 
     fake = _with_items("a", "b")
     fake.drop_scores = 2
 
-    with pytest.raises(PushTimeoutError, match="pushing the run again writes them again"):
+    with pytest.raises(PushTimeoutError, match="pushing the run again writes the scores again"):
         _push(fake, _TWO_CASES)
     assert fake.scores == []
     name = _push(fake, _TWO_CASES)
@@ -940,11 +940,62 @@ def test_item_runs_sent_that_never_show_their_metadata_raise_and_pushing_again_s
         _push(fake, _TWO_CASES)
     assert fake.score_writes == []
 
-    fake.bare_reads = 0
-    name = _push(fake, _TWO_CASES)
+    # The push again meets one more bare read, waits, then sends nothing.
+    fake.bare_reads = 1
+    sleeps: list[float] = []
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", sleeps.append)
+    name = _push(fake, _TWO_CASES, timeout_s=60)
 
+    assert len(sleeps) == 1
     assert len(fake.runs) == 2
     _verify(fake, _TWO_CASES, name, timeout_s=0)
+
+
+def _bare_copy(fake: _FakeLangfuse, run: dict[str, Any]) -> dict[str, Any]:
+    """Add a copy of an item run that never shows its metadata, newest in the read-back."""
+    bare = dict(run, observation_id="obs-bare", trace_id="trace-bare", metadata={})
+    fake.runs.append(bare)
+    return bare
+
+
+def test_an_item_run_bare_for_good_beside_settled_ones_fails_verify_and_a_push_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    name = _push(fake, _TWO_CASES)
+    _bare_copy(fake, fake.runs[0])
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", lambda _: None)
+
+    with pytest.raises(PushTimeoutError, match=r"metadata of item run obs-bare"):
+        _verify(fake, _TWO_CASES, name, timeout_s=0)
+    with pytest.raises(
+        PushTimeoutError, match=r"\['obs-bare'\].*without the metadata.*nothing was sent"
+    ):
+        _push(fake, _TWO_CASES)
+    assert len(fake.runs) == 3
+
+
+def test_a_push_whose_cases_show_beside_a_bare_item_run_writes_scores_and_names_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    send = fake.run_experiment
+
+    def send_and_duplicate(**kwargs: Any) -> Any:
+        result = send(**kwargs)
+        _bare_copy(fake, fake.runs[-1])
+        return result
+
+    monkeypatch.setattr(fake, "run_experiment", send_and_duplicate)
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", lambda _: None)
+
+    with pytest.raises(
+        PushTimeoutError,
+        match=r"lacks.*metadata of item run obs-bare.*waits for item runs \['obs-bare'\] "
+        r"to show their metadata and sends nothing until they do",
+    ):
+        _push(fake, _TWO_CASES)
+    assert fake.score_writes
 
 
 def test_a_push_again_waits_for_held_item_runs_to_show_their_metadata_before_sending(
