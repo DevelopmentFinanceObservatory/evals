@@ -905,7 +905,7 @@ def test_a_push_waits_for_langfuse_to_show_it(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_an_item_run_shown_before_its_metadata_is_waited_for(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     fake = _with_items("a", "b")
     # The read before sending shows nothing, then the first read after sending shows
@@ -915,10 +915,13 @@ def test_an_item_run_shown_before_its_metadata_is_waited_for(
     sleeps: list[float] = []
     monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", sleeps.append)
 
-    name = _push(fake, _TWO_CASES, timeout_s=60)
+    with caplog.at_level("INFO", logger="dfo_evals.langfuse_sink"):
+        name = _push(fake, _TWO_CASES, timeout_s=60)
 
     assert len(sleeps) == 1
     assert len(fake.runs) == 2
+    assert "waiting for 2 item runs to show their metadata" in caplog.text
+    assert "item runs showed their metadata after" in caplog.text
     _verify(fake, _TWO_CASES, name, timeout_s=0)
 
 
@@ -969,7 +972,9 @@ def test_an_item_run_bare_for_good_beside_settled_ones_fails_verify_and_a_push_a
     with pytest.raises(PushTimeoutError, match=r"metadata of item run obs-bare"):
         _verify(fake, _TWO_CASES, name, timeout_s=0)
     with pytest.raises(
-        PushTimeoutError, match=r"\['obs-bare'\].*without the metadata.*nothing was sent"
+        PushTimeoutError,
+        match=r"\['obs-bare'\].*without the metadata.*nothing was sent\. Pushing the run "
+        r"again waits for them again and sends nothing until they show it",
     ):
         _push(fake, _TWO_CASES)
     assert len(fake.runs) == 3
@@ -991,11 +996,13 @@ def test_a_push_whose_cases_show_beside_a_bare_item_run_writes_scores_and_names_
 
     with pytest.raises(
         PushTimeoutError,
-        match=r"lacks.*metadata of item run obs-bare.*waits for item runs \['obs-bare'\] "
-        r"to show their metadata and sends nothing until they do",
+        match=r"lacks.*metadata of item run obs-bare; pushing the run again first waits for "
+        r"the item runs above to show their metadata and sends and writes nothing until "
+        r"they do, then writes the scores again",
     ):
         _push(fake, _TWO_CASES)
-    assert fake.score_writes
+    # Case a scores two checks on its item run; case b scores none, and the bare copy none.
+    assert sorted(write["observation_id"] for write in fake.score_writes) == ["obs-0", "obs-0"]
 
 
 def test_a_push_again_waits_for_held_item_runs_to_show_their_metadata_before_sending(

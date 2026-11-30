@@ -552,16 +552,16 @@ def push_run(
         timeout_s=max(0.0, deadline - time.monotonic()),
     )
     if missing:
-        bare = (
-            f"; it also waits for item runs {unsettled} to show their metadata and sends "
-            "nothing until they do"
+        wait = (
+            "first waits for the item runs above to show their metadata and sends and "
+            "writes nothing until they do, then "
             if unsettled
             else ""
         )
         raise PushTimeoutError(
             f"after {timeout_s:.0f} s Langfuse lacks, under {run_name}: {'; '.join(missing)}; "
-            "pushing the run again writes the scores again under the same ids, so a score "
-            f"that was only slow is overwritten, not duplicated{bare}"
+            f"pushing the run again {wait}writes the scores again under the same ids, so a "
+            "score that was only slow is overwritten, not duplicated"
         )
     return run_name
 
@@ -640,6 +640,7 @@ def _read_settled(
             Nothing was sent.
     """
     deadline = time.monotonic() + timeout_s
+    bare_since: float | None = None
     while True:
         held, unsettled = _read_pushed(
             client=client,
@@ -649,15 +650,36 @@ def _read_settled(
             project_id=project_id,
             input_digests=input_digests,
         )
+        bare_since = _log_bare(run_name=run_name, unsettled=unsettled, since=bare_since)
         if not unsettled:
             return held
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise PushTimeoutError(
                 f"after {timeout_s:.0f} s Langfuse shows item runs {unsettled} under "
-                f"{run_name} without the metadata a push writes; nothing was sent"
+                f"{run_name} without the metadata a push writes; nothing was sent. Pushing "
+                "the run again waits for them again and sends nothing until they show it"
             )
         time.sleep(min(_POLL_INTERVAL_S, remaining))
+
+
+def _log_bare(*, run_name: str, unsettled: Sequence[str], since: float | None) -> float | None:
+    """Log when item runs first show without their metadata and when they all show it.
+
+    Returns:
+        When the wait for that metadata began, or None when no item run lacks it.
+    """
+    if unsettled and since is None:
+        logger.info("%s: waiting for %d item runs to show their metadata", run_name, len(unsettled))
+        return time.monotonic()
+    if not unsettled and since is not None:
+        logger.info(
+            "%s: item runs showed their metadata after %.0f s",
+            run_name,
+            time.monotonic() - since,
+        )
+        return None
+    return since
 
 
 def _await_visible(
@@ -694,6 +716,7 @@ def _await_visible(
     }
 
     deadline = time.monotonic() + timeout_s
+    bare_since: float | None = None
     while True:
         held, unsettled = _read_pushed(
             client=client,
@@ -703,6 +726,7 @@ def _await_visible(
             project_id=project_id,
             input_digests=input_digests,
         )
+        bare_since = _log_bare(run_name=run_name, unsettled=unsettled, since=bare_since)
         _check_matches(
             held=held, digests=expected_digests, scores=expected_scores, run_name=run_name
         )
