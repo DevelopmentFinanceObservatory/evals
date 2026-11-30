@@ -413,10 +413,12 @@ def push_run(
             ``timeout_s``. They may still appear: ``verify_pushed`` checks later. Pushing
             the run again sends them again, so a case Langfuse was only slow to show
             would get a second item run.
-        PushTimeoutError: Every case appeared but some scores did not within
-            ``timeout_s``. Pushing the run again writes those scores again under the
-            same ids and timestamps, so a score that was only slow is overwritten, not
-            duplicated.
+        PushTimeoutError: Every case appeared but some scores, or the metadata of
+            some item run, did not within ``timeout_s``. Pushing the run again writes
+            those scores again under the same ids and timestamps, so a score that was
+            only slow is overwritten, not duplicated. Also raised, with nothing sent,
+            when an item run Langfuse already holds under this experiment still lacks
+            the metadata a push writes after ``timeout_s``.
     """
     outputs = outputs or {}
     if extra := sorted(set(outputs) - {(r.case_id, r.trial) for r in run.results}):
@@ -444,13 +446,14 @@ def push_run(
         _refuse_unsafe_integers(output, where=f"case {case_id!r} output")
 
     project_id = _sole_project_id(client)
-    held = _read_pushed(
+    held = _read_settled(
         client=client,
         run=run,
         run_name=run_name,
         groups=groups,
         project_id=project_id,
         input_digests=input_digests,
+        timeout_s=timeout_s,
     )
     for case_id, item_run in held.items():
         if item_run.case_digest != _case_digest(by_case[case_id]):
@@ -599,6 +602,47 @@ def verify_pushed(
         )
 
 
+def _read_settled(
+    *,
+    client: Langfuse,
+    run: Run,
+    run_name: str,
+    groups: Sequence[_DatasetCases],
+    project_id: str,
+    input_digests: Mapping[str, str],
+    timeout_s: float,
+) -> dict[str, _ItemRun]:
+    """Read what Langfuse holds of a run before sending, once every item run shows its metadata.
+
+    An item run without the metadata a push writes cannot say which case it holds, so
+    sending before it settles could send that case a second time.
+
+    Raises:
+        PushMismatchError: As ``_read_pushed``.
+        PushTimeoutError: An item run still lacks that metadata after ``timeout_s``.
+            Nothing was sent.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        held, unsettled = _read_pushed(
+            client=client,
+            run=run,
+            run_name=run_name,
+            groups=groups,
+            project_id=project_id,
+            input_digests=input_digests,
+        )
+        if not unsettled:
+            return held
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise PushTimeoutError(
+                f"after {timeout_s:.0f} s Langfuse shows item runs {unsettled} under "
+                f"{run_name} without the metadata a push writes; nothing was sent"
+            )
+        time.sleep(min(_POLL_INTERVAL_S, remaining))
+
+
 def _await_visible(
     *,
     client: Langfuse,
@@ -612,11 +656,13 @@ def _await_visible(
 ) -> tuple[dict[str, _ItemRun], list[str]]:
     """Read Langfuse back until it shows every case and score of a run, or time runs out.
 
-    With ``cases_only``, wait only for every case, not for its scores.
+    With ``cases_only``, wait only for every case, not for its scores. An item run shown
+    without the metadata a push writes is waited on as well, since that metadata can
+    reach the read-back after the item run does.
 
     Returns:
-        The item runs Langfuse shows by case id, and a description of each case and
-        score it still lacks, empty when it shows everything.
+        The item runs Langfuse shows by case id, and a description of each case, score
+        and item run it still lacks, empty when it shows everything.
 
     Raises:
         PushMismatchError: Langfuse shows a case or score that differs from the run, or
@@ -631,7 +677,7 @@ def _await_visible(
 
     deadline = time.monotonic() + timeout_s
     while True:
-        held = _read_pushed(
+        held, unsettled = _read_pushed(
             client=client,
             run=run,
             run_name=run_name,
@@ -645,7 +691,7 @@ def _await_visible(
         missing = _missing(
             held=held,
             scores={case_id: {} for case_id in by_case} if cases_only else expected_scores,
-        )
+        ) + [f"metadata of item run {item_run_id}" for item_run_id in unsettled]
         if not missing:
             logger.info("%s: Langfuse shows all %d cases", run_name, len(by_case))
             return held, []
@@ -772,17 +818,22 @@ def _read_pushed(
     groups: Sequence[_DatasetCases],
     project_id: str,
     input_digests: Mapping[str, str],
-) -> dict[str, _ItemRun]:
+) -> tuple[dict[str, _ItemRun], list[str]]:
     """Read the item runs Langfuse shows under an experiment in each dataset, by case id.
 
+    Returns:
+        The item runs by case id, and the ids of item runs Langfuse shows without the
+        metadata a push writes, which may still arrive.
+
     Raises:
-        PushMismatchError: An item run lacks the metadata a push writes, is of a case the
-            run does not map to its dataset, is of another item than the case maps to,
-            or holds another input than the run evaluated.
+        PushMismatchError: An item run is of a case the run does not map to its dataset,
+            is of another item than the case maps to, or holds another input than the
+            run evaluated.
     """
     found: dict[str, _ItemRun] = {}
+    unsettled: list[str] = []
     for group in groups:
-        shown = _read_experiment_items(
+        shown, bare = _read_experiment_items(
             client=client,
             run=run,
             run_name=run_name,
@@ -791,6 +842,7 @@ def _read_pushed(
             ),
             group=group,
         )
+        unsettled += bare
         if stray := sorted(set(shown) - set(group.items)):
             raise PushMismatchError(
                 f"Langfuse shows cases {stray} under {run_name} in dataset "
@@ -808,21 +860,24 @@ def _read_pushed(
                     "another input than the run evaluated"
                 )
         found |= shown
-    return found
+    return found, unsettled
 
 
 def _read_experiment_items(
     *, client: Langfuse, run: Run, run_name: str, experiment_id: str, group: _DatasetCases
-) -> dict[str, _ItemRun]:
+) -> tuple[dict[str, _ItemRun], list[str]]:
     """Read the item runs Langfuse shows under an experiment in one dataset, newest first.
 
     The read filters on the experiment id a push writes under as well as its name, so
     item runs another experiment of the same name holds stay out of the read-back.
+    Langfuse can show an item run before the metadata a push writes on it, so such an
+    item run is returned apart, by id, for the caller to wait on.
 
-    Raises:
-        PushMismatchError: An item run lacks the metadata a push writes.
+    Returns:
+        The item runs by case id, and the ids of item runs shown without that metadata.
     """
     found: dict[str, _ItemRun] = {}
+    unsettled: list[str] = []
     cursor: str | None = None
     while True:
         page = client.api.experiments.list_items(
@@ -840,9 +895,8 @@ def _read_experiment_items(
             metadata = item.metadata or {}
             keys = (_CASE_ID_KEY, _CASE_DIGEST_KEY, _OUTPUT_DIGEST_KEY)
             if any(key not in metadata for key in keys):
-                raise PushMismatchError(
-                    f"item run {item.id} under {run_name} lacks the metadata a push writes"
-                )
+                unsettled.append(str(item.id))
+                continue
             # Newest first, so a case sent twice reads as its latest item run.
             found.setdefault(
                 str(metadata[_CASE_ID_KEY]),
@@ -865,7 +919,7 @@ def _read_experiment_items(
         if not page.data or not cursor:
             break
 
-    return found
+    return found, unsettled
 
 
 def _check_matches(

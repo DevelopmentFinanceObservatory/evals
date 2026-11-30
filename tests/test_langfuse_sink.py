@@ -68,7 +68,8 @@ class _FakeLangfuse:
     The next push loses its first `drop_runs` item runs, and the next `drop_scores`
     score writes are lost, as a failed send would. `hide_scores` keeps scores from
     reading back, and the next `hidden_reads` reads show nothing, as before Langfuse
-    shows a push.
+    shows a push. The next `bare_reads` reads show each item run without the metadata a
+    push writes, as when Langfuse shows an item run before its metadata.
     """
 
     def __init__(self, *, project: str = _PROJECT) -> None:
@@ -83,6 +84,7 @@ class _FakeLangfuse:
         self.drop_scores = 0
         self.hide_scores = False
         self.hidden_reads = 0
+        self.bare_reads = 0
         self.score_limits: list[int] = []
         self.score_writes: list[dict[str, Any]] = []
         self.scores: list[dict[str, Any]] = []
@@ -272,6 +274,8 @@ class _FakeLangfuse:
         if self.hidden_reads:
             self.hidden_reads -= 1
             return SimpleNamespace(data=[], meta=SimpleNamespace(cursor=None))
+        bare = self.bare_reads > 0
+        self.bare_reads -= bare
         shown = [
             run
             for run in reversed(self.runs)
@@ -294,7 +298,7 @@ class _FakeLangfuse:
                     experiment_item_id=run["item"],
                     input=json.dumps(_js_numbers(run["input"])),
                     output=json.dumps(_js_numbers(json.loads(run["output"]))),
-                    metadata=run["metadata"],
+                    metadata={} if bare else run["metadata"],
                     scores=[]
                     if self.hide_scores
                     else [
@@ -898,6 +902,66 @@ def test_a_push_waits_for_langfuse_to_show_it(monkeypatch: pytest.MonkeyPatch) -
     assert len(fake.runs) == 2
     assert _push(fake, _TWO_CASES) == name
     assert len(fake.runs) == 2
+
+
+def test_an_item_run_shown_before_its_metadata_is_waited_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    # The first read after sending shows both item runs without their metadata.
+    fake.hidden_reads = 1
+    fake.bare_reads = 1
+    sleeps: list[float] = []
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", sleeps.append)
+
+    name = _push(fake, _TWO_CASES, timeout_s=60)
+
+    assert len(sleeps) == 1
+    assert len(fake.runs) == 2
+    _verify(fake, _TWO_CASES, name, timeout_s=0)
+
+
+def test_a_push_again_waits_for_held_item_runs_to_show_their_metadata_before_sending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    name = _push(fake, _TWO_CASES)
+    fake.bare_reads = 1
+    sleeps: list[float] = []
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", sleeps.append)
+
+    assert _push(fake, _TWO_CASES, timeout_s=60) == name
+
+    assert len(sleeps) == 1
+    assert len(fake.runs) == 2
+
+
+def test_a_push_again_over_item_runs_that_never_show_their_metadata_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    _push(fake, _TWO_CASES)
+    fake.bare_reads = 1_000
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", lambda _: None)
+
+    with pytest.raises(
+        PushTimeoutError, match=r"without the metadata a push writes; nothing was sent"
+    ):
+        _push(fake, _TWO_CASES)
+
+    assert len(fake.runs) == 2
+
+
+def test_verify_pushed_times_out_on_an_item_run_that_never_shows_its_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = _with_items("a", "b")
+    name = _push(fake, _TWO_CASES)
+    fake.bare_reads = 1_000
+    monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", lambda _: None)
+
+    with pytest.raises(PushTimeoutError, match=r"metadata of item run"):
+        _verify(fake, _TWO_CASES, name, timeout_s=0)
 
 
 def test_whole_number_floats_read_back_as_ints_still_match() -> None:
