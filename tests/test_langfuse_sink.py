@@ -1006,7 +1006,7 @@ def test_a_push_whose_cases_show_beside_a_bare_item_run_writes_scores_and_names_
 
 
 def test_a_push_again_waits_for_held_item_runs_to_show_their_metadata_before_sending(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     fake = _with_items("a", "b")
     name = _push(fake, _TWO_CASES)
@@ -1014,10 +1014,13 @@ def test_a_push_again_waits_for_held_item_runs_to_show_their_metadata_before_sen
     sleeps: list[float] = []
     monkeypatch.setattr("dfo_evals.langfuse_sink.time.sleep", sleeps.append)
 
-    assert _push(fake, _TWO_CASES, timeout_s=60) == name
+    with caplog.at_level("INFO", logger="dfo_evals.langfuse_sink"):
+        assert _push(fake, _TWO_CASES, timeout_s=60) == name
 
     assert len(sleeps) == 1
     assert len(fake.runs) == 2
+    assert "waiting for 2 item runs to show their metadata" in caplog.text
+    assert "item runs showed their metadata after" in caplog.text
 
 
 def test_a_push_again_over_item_runs_that_never_show_their_metadata_sends_nothing(
