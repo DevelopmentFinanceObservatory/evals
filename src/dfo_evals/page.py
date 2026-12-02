@@ -18,10 +18,15 @@ from typing import Final
 from dfo_evals.records import RecordSchemaError, iter_runs, read_run
 from dfo_evals.summary import (
     PERCENT_DECIMALS,
+    SIGNIFICANCE_LEVEL,
     GroupSummary,
     RunSummary,
+    SharedChange,
+    TrialFlips,
+    changed_inputs,
     chronological,
     display_percent,
+    flaky_trials,
     shared_change,
     summarise_run,
 )
@@ -34,24 +39,37 @@ ALL_CASES_LABEL: Final = "All cases"
 NO_VALUE: Final = "n/a"
 # A change cell with nothing to compare against: a new group or the suite's first run.
 NO_PREVIOUS: Final = "new"
-# A change cell whose previous run scored a different set of cases (another dataset
-# digest), so a change in rate would not measure the system.
+# A run note: the previous run scored another corpus (dataset digest). The change is
+# still taken, over the cases both runs scored on the same input.
 CORPUS_CHANGED: Final = "corpus changed"
+# A run note: the previous run tested the same revision, so the change is noise or a
+# change outside the code (data, model, corpus).
+SAME_REVISION: Final = "same revision as the previous run"
 # A change cell whose previous run named another headline check, so its trials passed
 # by another rule.
 HEADLINE_CHANGED: Final = "headline changed"
 # A change cell whose group shares no scored (case_id, trial) pair with the previous run.
-NO_SHARED_TRIALS: Final = "no trials scored in both"
+NO_SHARED_TRIALS: Final = "no trials scored in both on the same input"
 # Follows a change taken over only some of either run's scored trials.
 SHARED_TRIALS_PREFIX: Final = "over"
 SHARED_TRIAL: Final = "trial"
 SHARED_TRIALS: Final = "trials"
 UNREADABLE_HEADING: Final = "Unreadable runs"
+CHANGED_HEADING: Final = "Changed since the previous run"
+FLAKY_HEADING: Final = "Flaky cases"
+P_VALUE_DECIMALS: Final = 3
+P_VALUE_FLOOR: Final = 10**-P_VALUE_DECIMALS
+P_VALUE_MAX_DECIMALS: Final = 20
+PASS_MARK: Final = "P"
+FAIL_MARK: Final = "F"
+UNSCORED_MARK: Final = "\N{MIDDLE DOT}"
 MINUS_SIGN: Final = "\N{MINUS SIGN}"
 RANGE_SEPARATOR: Final = "\N{EN DASH}"
 DISTRIBUTION_SEPARATOR: Final = " \N{MIDDLE DOT} "
-# Run, start time and revision are text; the rest of the history columns are numbers.
+# Run, start time and revision are text; the rest of the history columns are numbers,
+# except the notes column at the end.
 _HISTORY_TEXT_COLUMNS: Final = 3
+_CHANGE_HEADERS: Final = ("Newly failing", "Newly passing", "p")
 _NUM_CLASS: Final = ' class="num"'
 
 _CSS: Final = """
@@ -95,6 +113,8 @@ th, td { padding: 0.375rem 0.625rem; border-bottom: 1px solid var(--rule); text-
   white-space: nowrap; }
 thead th { background: var(--head-bg); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
+ul.cases { columns: 18rem; margin: 0.25rem 0 0.75rem; padding-left: 1.25rem; }
+h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
 .up { color: var(--up); }
 .down { color: var(--down); }
 code { font-size: 0.9em; }
@@ -216,11 +236,14 @@ def _suite_section(*, suite: str, runs: Sequence[RunSummary]) -> str:
             f'<h2 id="{_suite_id(suite)}">{escape(suite)}</h2>',
             '<p class="meta">Latest run <code>'
             f"{escape(manifest.run_id)}</code>, started {escape(format_time(manifest.started_at))}"
-            f", revision <code>{escape(manifest.revision)}</code>.</p>",
+            f", revision <code>{escape(manifest.revision)}</code>"
+            f"{_meta_notes(latest, previous)}.</p>",
             f'<p class="note">In the latest run a trial passes when {scoring}. Excluded trials are grader, '
             "infra or reference faults and do not count towards scores.</p>",
             _groups_table(suite=suite, latest=latest, previous=previous),
+            _changed_section(latest=latest, previous=previous),
             _history_table(suite=suite, runs=runs),
+            _flaky_section(runs=runs[-HISTORY_LIMIT:]),
             "</section>",
         )
     )
@@ -233,6 +256,7 @@ def _groups_table(*, suite: str, latest: RunSummary, previous: RunSummary | None
     repeat the success rate.
     """
     headers = ["Group", "Scored trials", "Success rate", "Change since previous run"]
+    headers += _CHANGE_HEADERS
     if latest.multi_trial:
         headers += [
             "Cases passing every trial",
@@ -241,6 +265,8 @@ def _groups_table(*, suite: str, latest: RunSummary, previous: RunSummary | None
     headers.append("Excluded trials")
 
     incomparable = _incomparable(latest, previous)
+    exclude = changed_inputs(current=latest, previous=previous) if previous else frozenset()
+    corpus_changed = _corpus_changed(latest, previous)
     rows: list[tuple[str, GroupSummary, GroupSummary | None]] = [
         (ALL_CASES_LABEL, latest.all_cases, previous.all_cases if previous else None)
     ]
@@ -254,7 +280,13 @@ def _groups_table(*, suite: str, latest: RunSummary, previous: RunSummary | None
         cells = [
             _num(str(group.scored_trials)),
             _num(format_rate(group.success_rate)),
-            _change_cell(current=group, previous=before, incomparable=incomparable),
+            *_change_cells(
+                current=group,
+                previous=before,
+                incomparable=incomparable,
+                exclude=exclude,
+                corpus_changed=corpus_changed,
+            ),
         ]
         if latest.multi_trial:
             cells += [
@@ -277,29 +309,178 @@ def _history_table(*, suite: str, runs: Sequence[RunSummary]) -> str:
         f"<td>{escape(format_time(run.manifest.started_at))}</td>"
         f"<td><code>{escape(run.manifest.revision)}</code></td>"
         f"{_num(format_rate(run.all_cases.success_rate))}"
-        + _change_cell(
-            current=run.all_cases,
-            previous=before.all_cases if before else None,
-            incomparable=_incomparable(run, before),
+        + "".join(
+            _change_cells(
+                current=run.all_cases,
+                previous=before.all_cases if before else None,
+                incomparable=_incomparable(run, before),
+                exclude=changed_inputs(current=run, previous=before) if before else frozenset(),
+                corpus_changed=_corpus_changed(run, before),
+            )
         )
+        + f"<td>{escape('; '.join(_run_notes(run, before)))}</td>"
         + "</tr>"
         for run, before in reversed(recent)
     ]
     shown = f"last {len(recent)} runs" if len(recent) > 1 else "1 run"
     return _table(
         caption=f"History of {suite}, {shown}, newest first",
-        headers=["Run", "Started (UTC)", "Revision", "Success rate", "Change"],
+        headers=[
+            "Run",
+            "Started (UTC)",
+            "Revision",
+            "Success rate",
+            "Change",
+            *_CHANGE_HEADERS,
+            "Notes",
+        ],
         rows=body,
         text_columns=_HISTORY_TEXT_COLUMNS,
+        trailing_text_columns=1,
     )
 
 
+def _run_notes(run: RunSummary, previous: RunSummary | None) -> list[str]:
+    """Say what besides the system differs from the previous run: corpus or revision."""
+    if previous is None:
+        return []
+    notes = []
+    if _corpus_changed(run, previous):
+        now, before = run.input_digests.keys(), previous.input_digests.keys()
+        changed = changed_inputs(current=run, previous=previous)
+        notes.append(
+            f"{CORPUS_CHANGED}: {len(now - before)} added, {len(before - now)} removed, "
+            f"{len(changed)} with a new input"
+        )
+    if run.manifest.revision == previous.manifest.revision:
+        notes.append(SAME_REVISION)
+    return notes
+
+
+def _corpus_changed(run: RunSummary, previous: RunSummary | None) -> bool:
+    """Whether the previous run scored another corpus (dataset digest)."""
+    return previous is not None and run.manifest.dataset_digest != previous.manifest.dataset_digest
+
+
+def _meta_notes(run: RunSummary, previous: RunSummary | None) -> str:
+    """The run notes as a clause for the latest-run line, or empty."""
+    notes = _run_notes(run, previous)
+    return f" ({escape('; '.join(notes))})" if notes else ""
+
+
+def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
+    """List the cases whose result flipped since the previous run, each way."""
+    if previous is None or _incomparable(latest, previous) is not None:
+        return ""
+    change = shared_change(
+        current=latest.all_cases,
+        previous=previous.all_cases,
+        exclude_cases=changed_inputs(current=latest, previous=previous),
+    )
+    since = f"<code>{escape(previous.manifest.run_id)}</code>"
+    if change.trials == 0:
+        return f'<p class="note">No trials scored in both runs on the same input, so none compare with {since}.</p>'
+    if not change.newly_failing and not change.newly_passing:
+        return f'<p class="note">No case changed result since {since}.</p>'
+    if _corpus_changed(latest, previous):
+        verdict = (
+            "the corpus changed, so expectations may differ and the flips need not be the system"
+        )
+    elif change.significant:
+        verdict = "more than the run-to-run noise"
+    else:
+        verdict = "within the run-to-run noise"
+    parts = [
+        f"<h3>{escape(CHANGED_HEADING)}</h3>",
+        f'<p class="note">Against {since}, '
+        f"{len(change.newly_failing)} trials went from pass to fail and "
+        f"{len(change.newly_passing)} from fail to pass (p = {escape(format_p(change.p_value))}, "
+        f"{verdict}).</p>",
+    ]
+    for title, pairs in (
+        ("Newly failing", change.newly_failing),
+        ("Newly passing", change.newly_passing),
+    ):
+        if pairs:
+            items = "".join(
+                f"<li>{_case_label(latest, case_id, trial)}</li>" for case_id, trial in pairs
+            )
+            parts.append(f'<p>{escape(title)} ({len(pairs)})</p><ul class="cases">{items}</ul>')
+    return "\n".join(parts)
+
+
+def _case_label(run: RunSummary, case_id: str, trial: int) -> str:
+    """Render a case id, its trial in a multi-trial run, and its tags."""
+    label = f"<code>{escape(case_id)}</code>"
+    if run.multi_trial:
+        label += f" trial {trial}"
+    tags = run.tags.get(case_id, ())
+    if tags:
+        label += f' <span class="note">{escape(", ".join(tags))}</span>'
+    return label
+
+
+def _flaky_section(*, runs: Sequence[RunSummary]) -> str:
+    """List trials that changed result more than once across the shown runs."""
+    flaky = flaky_trials(runs)
+    shown = f"the last {len(runs)} runs" if len(runs) > 1 else "1 run"
+    if not flaky:
+        return f'<p class="note">No case changed result more than once in {shown}.</p>'
+    latest = runs[-1]
+    body = [
+        f'<tr><th scope="row">{_case_label(latest, item.case_id, item.trial)}</th>'
+        f"{_num(str(item.flips))}"
+        f"<td><code>{escape(_format_outcomes(item))}</code></td></tr>"
+        for item in flaky
+    ]
+    return _table(
+        caption=f"{FLAKY_HEADING}: changed result more than once in {shown}",
+        headers=["Case", "Flips", "Results, oldest first"],
+        rows=body,
+        trailing_text_columns=1,
+    )
+
+
+def _format_outcomes(item: TrialFlips) -> str:
+    """Render a trial's results as P, F, or a dot for a run that did not score it."""
+    marks = {True: PASS_MARK, False: FAIL_MARK, None: UNSCORED_MARK}
+    return "".join(marks[outcome] for outcome in item.outcomes)
+
+
+def format_p(p_value: float) -> str:
+    """Format a p-value to three decimals, or as below the floor.
+
+    A value that would round onto ``SIGNIFICANCE_LEVEL`` gets more decimals, so the
+    shown value always falls on the same side of it as the colour.
+    """
+    if p_value < P_VALUE_FLOOR:
+        return f"<{P_VALUE_FLOOR:.{P_VALUE_DECIMALS}f}"
+    decimals = P_VALUE_DECIMALS
+    # A p equal to the level is not significant and reads as the level itself. Any other
+    # float leaves it within 17 significant digits, so the cap is never what stops it.
+    if p_value != SIGNIFICANCE_LEVEL:
+        while decimals < P_VALUE_MAX_DECIMALS and round(p_value, decimals) == SIGNIFICANCE_LEVEL:
+            decimals += 1
+    return f"{p_value:.{decimals}f}"
+
+
 def _table(
-    *, caption: str, headers: Sequence[str], rows: Sequence[str], text_columns: int = 1
+    *,
+    caption: str,
+    headers: Sequence[str],
+    rows: Sequence[str],
+    text_columns: int = 1,
+    trailing_text_columns: int = 0,
 ) -> str:
-    """Render a table in a scrolling wrapper; headers after ``text_columns`` are numeric."""
+    """Render a table in a scrolling wrapper.
+
+    The first ``text_columns`` and the last ``trailing_text_columns`` headers are text;
+    the rest are numeric.
+    """
+    numeric_end = len(headers) - trailing_text_columns
     head = "".join(
-        f'<th scope="col"{_NUM_CLASS if index >= text_columns else ""}>{escape(header)}</th>'
+        f'<th scope="col"{_NUM_CLASS if text_columns <= index < numeric_end else ""}>'
+        f"{escape(header)}</th>"
         for index, header in enumerate(headers)
     )
     return (
@@ -317,42 +498,61 @@ def _num(text: str) -> str:
 def _incomparable(run: RunSummary, previous: RunSummary | None) -> str | None:
     """Say why a run's rates cannot be compared with the run before it, or None.
 
-    Runs on different corpora (dataset digests) or scored by different headline checks
-    differ in rate without any change in the system.
+    Runs scored by different headline checks pass trials by different rules. A change of
+    corpus is no reason: the change is taken over the cases both runs scored on the same
+    input, and the run notes name the corpus change.
     """
     if previous is None:
         return None
-    if run.manifest.dataset_digest != previous.manifest.dataset_digest:
-        return CORPUS_CHANGED
     if run.manifest.headline_check != previous.manifest.headline_check:
         return HEADLINE_CHANGED
     return None
 
 
-def _change_cell(
-    *, current: GroupSummary, previous: GroupSummary | None, incomparable: str | None
-) -> str:
-    """Render a change cell; colour backs up the sign, never replaces it.
+def _change_cells(
+    *,
+    current: GroupSummary,
+    previous: GroupSummary | None,
+    incomparable: str | None,
+    exclude: frozenset[str],
+    corpus_changed: bool,
+) -> list[str]:
+    """Render the change, newly failing, newly passing and p cells.
 
-    A change against a run it cannot be compared with shows the reason, uncoloured.
-    Otherwise the change is taken over the ``(case_id, trial)`` pairs both runs of the
-    group scored. When those fall short of either run's scored trials, the cell names
-    how many trials it compares, or shows ``NO_SHARED_TRIALS`` when there are none.
+    A change against a run it cannot be compared with shows the reason. Otherwise the
+    change is taken over the ``(case_id, trial)`` pairs both runs of the group scored on
+    the same input. When those fall short of either run's scored trials, the change cell
+    names how many trials it compares, or shows ``NO_SHARED_TRIALS`` when there are none.
+    Colour backs up the sign, never replaces it, and marks only a change whose McNemar
+    p-value is below ``SIGNIFICANCE_LEVEL`` between runs of one corpus. The record has no
+    digest of a case's expectations, so after a corpus change flips can come from edited
+    expectations, and the change stays uncoloured.
     """
+    blank = [_num(NO_VALUE)] * len(_CHANGE_HEADERS)
     if previous is None:
-        return _num(NO_PREVIOUS)
+        return [_num(NO_PREVIOUS), *blank]
     if incomparable is not None:
-        return _num(incomparable)
-    change = shared_change(current=current, previous=previous)
-    if change.partial and change.trials == 0:
-        return _num(NO_SHARED_TRIALS)
+        return [_num(incomparable), *blank]
+    change = shared_change(current=current, previous=previous, exclude_cases=exclude)
+    if change.trials == 0:
+        return [_num(NO_SHARED_TRIALS if change.partial else NO_VALUE), *blank]
+    return [
+        _change_text_cell(change, colour=change.significant and not corpus_changed),
+        _num(str(len(change.newly_failing))),
+        _num(str(len(change.newly_passing))),
+        _num(format_p(change.p_value)),
+    ]
+
+
+def _change_text_cell(change: SharedChange, *, colour: bool) -> str:
+    """Render the change in percentage points, coloured by its sign when ``colour``."""
     text = format_change(change.change_pp)
     if change.partial:
         noun = SHARED_TRIAL if change.trials == 1 else SHARED_TRIALS
         text = f"{text} {SHARED_TRIALS_PREFIX} {change.trials} {noun}"
-    if text.startswith("+"):
+    if colour and text.startswith("+"):
         return f'<td class="num up">{escape(text)}</td>'
-    if text.startswith(MINUS_SIGN):
+    if colour and text.startswith(MINUS_SIGN):
         return f'<td class="num down">{escape(text)}</td>'
     return _num(text)
 
@@ -395,9 +595,16 @@ def _document(body: str) -> str:
             body,
             "</main>",
             "<footer><p>Success rate is passes over scored trials. Change is in percentage "
-            "points against the previous run of the same suite, shown only when both runs scored the "
-            "same corpus by the same headline check. It compares success rates over the trials "
-            "both runs scored, and says how many trials that is when either run scored others. "
+            "points against the previous run of the same suite, shown only when both runs used "
+            "the same headline check. It compares the trials both runs scored on the same input, "
+            "and says how many trials that is when either run scored others. Newly failing and "
+            "newly passing count those trials that flipped each way, and p is the exact McNemar "
+            "p-value of the two counts: the chance of a split at least this uneven if nothing "
+            f"changed. A change is coloured only when p is below {SIGNIFICANCE_LEVEL} and the corpus is "
+            "unchanged, since the record holds no digest of a case's expectations. A few "
+            "flips each way between runs is normal noise; flaky cases are those that flipped "
+            "more than once in the runs shown, counting only flips between consecutive runs with the same "
+            "headline check, the same corpus and the same input for the case. "
             "Tags can overlap, so group rows need not add up to All cases.</p></footer>",
             "</body>",
             "</html>",
