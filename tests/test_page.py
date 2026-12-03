@@ -8,13 +8,16 @@ import pytest
 
 from dfo_evals import page as page_module
 from dfo_evals.page import (
+    CHANGED_HEADING,
     CORPUS_CHANGED,
+    FLAKY_HEADING,
     HEADLINE_CHANGED,
     HISTORY_LIMIT,
     MINUS_SIGN,
     NO_PREVIOUS,
     NO_SHARED_TRIALS,
     RANGE_SEPARATOR,
+    SAME_REVISION,
     UNREADABLE_HEADING,
     build_page,
     main,
@@ -42,13 +45,14 @@ def make_case(
     tags: tuple[str, ...],
     trial: int = 1,
     check: str = "answer",
+    input_digest: str = "sha256:input",
 ) -> CaseResult:
     """Make a trial; ``passed=None`` makes an infra-excluded trial."""
     verdict = Verdict.PASS if passed else Verdict.FAIL
     return CaseResult(
         case_id=case_id,
         trial=trial,
-        input_digest="sha256:input",
+        input_digest=input_digest,
         checks=(CheckResult(name=check, verdict=verdict),),
         fault=FaultClass.INFRA if passed is None else None,
         duration_s=1.0,
@@ -95,14 +99,15 @@ def save_results(
     suite: str = "apis-search",
     dataset_digest: str = "sha256:dataset",
     headline_check: str | None = None,
+    revision: str | None = None,
 ) -> None:
-    """Write a run of ``results`` on day ``day``."""
+    """Write a run of ``results`` on day ``day``, at revision ``rev<day>`` by default."""
     manifest = RunManifest(
         suite=suite,
         run_id=f"night-{day:03d}",
         started_at=STARTED_AT + timedelta(days=day),
         finished_at=None,
-        revision=f"rev{day}",
+        revision=revision or f"rev{day}",
         environment={},
         dataset_digest=dataset_digest,
         headline_check=headline_check or HEADLINES.get(suite),
@@ -134,9 +139,12 @@ def test_the_group_table_lists_all_cases_first_then_tags_sorted(two_runs: Path) 
 def test_group_rows_show_rates_and_signed_change(two_runs: Path) -> None:
     page = build_page(root=two_runs).html
 
-    assert group_row(page, "All cases") == ["6", "50.0%", "0.0 pp", "0"]
-    assert group_row(page, DAC) == ["4", "50.0%", "+25.0 pp", "0"]
-    assert group_row(page, IMF) == ["2", "50.0%", f"{MINUS_SIGN}50.0 pp", "0"]
+    assert group_row(page, "All cases") == ["6", "50.0%", "0.0 pp", "1", "1", "1.000", "0"]
+    assert group_row(page, DAC) == ["4", "50.0%", "+25.0 pp", "0", "1", "1.000", "0"]
+    assert group_row(page, IMF) == ["2", "50.0%", f"{MINUS_SIGN}50.0 pp", "1", "0", "1.000", "0"]
+    # One flip each way is noise, so no change is coloured.
+    assert 'class="num up"' not in page
+    assert 'class="num down"' not in page
     assert "Cases passing every trial" not in page
 
 
@@ -159,22 +167,45 @@ def test_a_group_with_no_scored_trials_shows_n_a(tmp_path: Path) -> None:
     second = re.search(r"night-002</code></th>(.*?)</tr>", page)
     assert first
     assert second
-    assert re.findall(r"<td[^>]*>(.*?)</td>", first.group(1))[-2:] == ["n/a", NO_PREVIOUS]
-    assert re.findall(r"<td[^>]*>(.*?)</td>", second.group(1))[-2:] == ["n/a", "n/a"]
+    assert re.findall(r"<td[^>]*>(.*?)</td>", first.group(1))[2:4] == ["n/a", NO_PREVIOUS]
+    assert re.findall(r"<td[^>]*>(.*?)</td>", second.group(1))[2:4] == ["n/a", "n/a"]
 
 
-def test_a_change_of_corpus_replaces_the_change_with_a_flag(tmp_path: Path) -> None:
-    save_run(tmp_path, day=1, passes={DAC: [True, False]})
-    save_run(tmp_path, day=2, passes={DAC: [True]}, dataset_digest="sha256:smaller")
+def test_a_change_of_corpus_keeps_the_change_over_cases_on_the_same_input(
+    tmp_path: Path,
+) -> None:
+    save_results(
+        tmp_path,
+        day=1,
+        results=(
+            make_case(case_id="kept", passed=True, tags=(DAC,)),
+            make_case(case_id="edited", passed=True, tags=(DAC,)),
+            make_case(case_id="dropped", passed=False, tags=(DAC,)),
+        ),
+    )
+    save_results(
+        tmp_path,
+        day=2,
+        results=(
+            make_case(case_id="kept", passed=False, tags=(DAC,)),
+            make_case(case_id="edited", passed=False, tags=(DAC,), input_digest="sha256:new"),
+            make_case(case_id="added", passed=True, tags=(DAC,)),
+        ),
+        dataset_digest="sha256:other",
+    )
 
     page = build_page(root=tmp_path).html
 
-    assert group_row(page, "All cases")[2] == CORPUS_CHANGED
-    assert group_row(page, DAC)[2] == CORPUS_CHANGED
-    history = page[page.index("History of") :]
-    newest_row = history[history.index("night-002") :].split("</tr>")[0]
-    assert CORPUS_CHANGED in newest_row
-    assert 'class="num up"' not in page
+    # Only "kept" pairs: "edited" has a new input, "dropped" and "added" are in one run each.
+    assert group_row(page, "All cases")[2:6] == [
+        f"{MINUS_SIGN}100.0 pp over 1 trial",
+        "1",
+        "0",
+        "1.000",
+    ]
+    note = f"{CORPUS_CHANGED}: 1 added, 1 removed, 1 with a new input"
+    assert history_row(page, "night-002")[-1] == note
+    assert f"({note})." in page
 
 
 def test_history_is_newest_first_and_capped(tmp_path: Path) -> None:
@@ -266,6 +297,9 @@ def test_a_multi_trial_suite_shows_cases_by_passing_trials(tmp_path: Path) -> No
         "8",
         "75.0%",
         NO_PREVIOUS,
+        "n/a",
+        "n/a",
+        "n/a",
         "1 of 2",
         "0: 0 \N{MIDDLE DOT} 1: 1 \N{MIDDLE DOT} 2: 0 \N{MIDDLE DOT} 3: 1",
         "1 in 1 case",
@@ -353,8 +387,7 @@ def test_a_trial_newly_excluded_leaves_the_change_over_the_trials_both_runs_scor
     expected = f"{MINUS_SIGN}50.0 pp over 2 trials"
     assert group_row(page, "All cases")[1:3] == ["50.0%", expected]
     assert group_row(page, DAC)[2] == expected
-    assert history_row(page, "night-002")[-1] == expected
-    assert '<td class="num down">' + expected + "</td>" in page
+    assert history_row(page, "night-002")[3] == expected
 
 
 def test_an_excluded_failing_trial_shows_no_false_gain(tmp_path: Path) -> None:
@@ -389,7 +422,7 @@ def test_a_tag_that_gained_a_case_shows_the_change_over_its_shared_trials(tmp_pa
 
     assert group_row(page, "All cases")[2] == "+50.0 pp"
     assert group_row(page, DAC)[1:3] == ["100.0%", "+100.0 pp over 1 trial"]
-    assert history_row(page, "night-002")[-1] == "+50.0 pp"
+    assert history_row(page, "night-002")[3] == "+50.0 pp"
 
 
 def test_a_group_sharing_no_scored_trial_shows_a_flag(tmp_path: Path) -> None:
@@ -423,30 +456,28 @@ def test_a_history_run_sharing_no_scored_trial_shows_a_flag(tmp_path: Path) -> N
 
     page = build_page(root=tmp_path).html
 
-    assert history_row(page, "night-002")[-1] == NO_SHARED_TRIALS
+    assert history_row(page, "night-002")[3] == NO_SHARED_TRIALS
 
 
-def test_a_change_of_corpus_or_headline_outranks_a_change_of_scored_trials(
-    tmp_path: Path,
-) -> None:
+def test_a_change_of_headline_outranks_a_change_of_scored_trials(tmp_path: Path) -> None:
     save_run(tmp_path, day=1, passes={DAC: [True, False]})
     save_run(tmp_path, day=2, passes={DAC: [True]}, headline_check="answer_v2")
-    save_run(tmp_path, day=3, passes={DAC: [True, False]}, dataset_digest="sha256:other")
 
     page = build_page(root=tmp_path).html
 
-    assert history_row(page, "night-002")[-1] == HEADLINE_CHANGED
-    assert history_row(page, "night-003")[-1] == CORPUS_CHANGED
+    assert history_row(page, "night-002")[3:7] == [HEADLINE_CHANGED, "n/a", "n/a", "n/a"]
+    assert CHANGED_HEADING not in page
 
 
 def test_the_footer_says_how_a_change_is_taken(two_runs: Path) -> None:
     page = build_page(root=two_runs).html
 
     assert (
-        "shown only when both runs scored the same corpus by the same headline check. It "
-        "compares success rates over the trials both runs scored, and says how many trials "
-        "that is when either run scored others."
+        "shown only when both runs used the same headline check. It compares the trials both "
+        "runs scored on the same input"
     ) in page
+    assert "exact McNemar p-value" in page
+    assert "the same headline check, the same corpus and the same input for the case" in page
 
 
 def test_a_run_that_cannot_be_opened_is_listed_and_every_other_run_is_shown(
@@ -467,3 +498,116 @@ def test_a_run_that_cannot_be_opened_is_listed_and_every_other_run_is_shown(
 
     assert built.unreadable == ("apis-search/night-002",)
     assert "Latest run <code>night-001</code>" in built.html
+
+
+def test_a_significant_change_is_coloured_and_its_cases_listed(tmp_path: Path) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True] * 6 + [False], IMF: [True]})
+    save_run(tmp_path, day=2, passes={DAC: [False] * 6 + [True], IMF: [True]})
+
+    page = build_page(root=tmp_path).html
+
+    # 6 pass to fail against 1 fail to pass: p = 0.125, so no colour.
+    assert group_row(page, DAC)[3:6] == ["6", "1", "0.125"]
+    assert 'class="num down"' not in page
+
+    save_run(tmp_path, day=3, passes={DAC: [True] * 6 + [True], IMF: [True]})
+    page = build_page(root=tmp_path).html
+
+    # 6 fail to pass and none the other way: p = 0.031.
+    assert group_row(page, DAC)[2:6] == ["+85.7 pp", "0", "6", "0.031"]
+    assert '<td class="num up">+85.7 pp</td>' in page
+    changed = page[page.index(CHANGED_HEADING) : page.index("History of")]
+    assert "0 trials went from pass to fail and 6 from fail to pass (p = 0.031" in changed
+    assert "Newly passing (6)" in changed
+    assert "Newly failing" not in changed
+    assert f"<code>{DAC}-0</code>" in changed
+
+
+def test_no_change_says_so_in_place_of_the_list(two_runs: Path) -> None:
+    save_run(two_runs, day=3, passes={DAC: [True, True, False, False], IMF: [True, False]})
+
+    page = build_page(root=two_runs).html
+
+    assert "No case changed result since <code>night-002</code>." in page
+
+
+def test_a_trial_that_flips_back_and_forth_is_listed_as_flaky(tmp_path: Path) -> None:
+    for day, passed in enumerate((True, False, True, True), start=1):
+        save_run(tmp_path, day=day, passes={DAC: [passed, True]})
+
+    page = build_page(root=tmp_path).html
+
+    flaky = page[page.index(FLAKY_HEADING) :]
+    assert "changed result more than once in the last 4 runs" in flaky
+    row = flaky[flaky.index(f"<code>{DAC}-0</code>") :].split("</tr>")[0]
+    assert re.findall(r"<td[^>]*>(.*?)</td>", row) == ["2", "<code>PFPP</code>"]
+    assert f"<code>{DAC}-1</code>" not in flaky
+
+
+def test_no_flaky_trial_says_so(two_runs: Path) -> None:
+    page = build_page(root=two_runs).html
+
+    assert "No case changed result more than once in the last 2 runs." in page
+
+
+def test_a_run_on_the_previous_revision_is_noted(tmp_path: Path) -> None:
+    results = (make_case(case_id="a", passed=True, tags=(DAC,)),)
+    save_results(tmp_path, day=1, results=results, revision="abc")
+    save_results(tmp_path, day=2, results=results, revision="abc")
+
+    page = build_page(root=tmp_path).html
+
+    assert history_row(page, "night-002")[-1] == SAME_REVISION
+    assert history_row(page, "night-001")[-1] == ""
+    assert f"({SAME_REVISION})." in page
+
+
+def test_an_expectation_only_corpus_edit_is_counted_but_not_called_a_change(
+    tmp_path: Path,
+) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True] * 8 + [False] * 2})
+    save_run(tmp_path, day=2, passes={DAC: [False] * 8 + [False] * 2}, dataset_digest="sha256:b")
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2:6] == [f"{MINUS_SIGN}80.0 pp", "8", "0", "0.008"]
+    assert 'class="num down"' not in page
+    assert "the corpus changed, so expectations may differ" in page
+    assert "more than the run-to-run noise" not in page
+
+
+def test_runs_sharing_no_trial_show_no_counts_and_no_claim(tmp_path: Path) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [None, None]})
+    save_run(tmp_path, day=2, passes={DAC: [None, None]})
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2:6] == ["n/a", "n/a", "n/a", "n/a"]
+    assert "No case changed result since" not in page
+    assert "No trials scored in both runs on the same input" in page
+
+
+def test_every_input_changed_shows_no_claim(tmp_path: Path) -> None:
+    save_results(tmp_path, day=1, results=(make_case(case_id="a", passed=True, tags=(DAC,)),))
+    save_results(
+        tmp_path,
+        day=2,
+        results=(make_case(case_id="a", passed=True, tags=(DAC,), input_digest="sha256:new"),),
+        dataset_digest="sha256:other",
+    )
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2] == NO_SHARED_TRIALS
+    assert "No case changed result since" not in page
+    assert "No trials scored in both runs on the same input" in page
+
+
+def test_a_p_value_at_the_threshold_shows_enough_digits_to_match_its_colour() -> None:
+    assert page_module.format_p(0.0498) == "0.0498"
+    assert page_module.format_p(0.0501) == "0.0501"
+    # 117 against 150 flips: p = 0.0499832, which four decimals would show as 0.0500.
+    assert page_module.format_p(0.0499832) == "0.04998"
+    # A p equal to the level is not significant, uncoloured, and shown as the level.
+    assert page_module.format_p(0.05) == "0.050"
+    assert page_module.format_p(0.029) == "0.029"
