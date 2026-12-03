@@ -12,11 +12,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
+from operator import attrgetter
 from pathlib import Path
 from typing import Final
 
 from dfo_evals.records import RecordSchemaError, iter_runs, read_run
 from dfo_evals.summary import (
+    MIN_TESTABLE_FLIPS,
     PERCENT_DECIMALS,
     SIGNIFICANCE_LEVEL,
     GroupSummary,
@@ -57,9 +59,15 @@ SHARED_TRIALS: Final = "trials"
 UNREADABLE_HEADING: Final = "Unreadable runs"
 CHANGED_HEADING: Final = "Changed since the previous run"
 FLAKY_HEADING: Final = "Flaky cases"
+# The last group of flipped cases: flips no tag row counts, such as an untagged case or
+# one whose tags differ between the runs. Plain text, so no tag can be mistaken for it.
+NO_TAG_GROUP: Final = "Not counted in any tag row"
 P_VALUE_DECIMALS: Final = 3
 P_VALUE_FLOOR: Final = 10**-P_VALUE_DECIMALS
 P_VALUE_MAX_DECIMALS: Final = 20
+# A p cell for a change with fewer flips than any significant result needs, where a
+# p-value of 1.000 would read as a verdict rather than a lack of evidence.
+TOO_FEW_FLIPS: Final = "too few flips"
 PASS_MARK: Final = "P"
 FAIL_MARK: Final = "F"
 UNSCORED_MARK: Final = "\N{MIDDLE DOT}"
@@ -113,7 +121,10 @@ th, td { padding: 0.375rem 0.625rem; border-bottom: 1px solid var(--rule); text-
   white-space: nowrap; }
 thead th { background: var(--head-bg); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
-ul.cases { columns: 18rem; margin: 0.25rem 0 0.75rem; padding-left: 1.25rem; }
+ul.cases { margin: 0.25rem 0 0.5rem; padding-left: 1.25rem; }
+ul.cases li { overflow-wrap: anywhere; }
+details.flips { margin: 0.125rem 0; }
+details.flips > summary { cursor: pointer; }
 h3 { font-size: 1rem; margin: 1rem 0 0.25rem; }
 .up { color: var(--up); }
 .down { color: var(--down); }
@@ -372,48 +383,81 @@ def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
     """List the cases whose result flipped since the previous run, each way."""
     if previous is None or _incomparable(latest, previous) is not None:
         return ""
+    exclude = changed_inputs(current=latest, previous=previous)
     change = shared_change(
-        current=latest.all_cases,
-        previous=previous.all_cases,
-        exclude_cases=changed_inputs(current=latest, previous=previous),
+        current=latest.all_cases, previous=previous.all_cases, exclude_cases=exclude
     )
     since = f"<code>{escape(previous.manifest.run_id)}</code>"
     if change.trials == 0:
         return f'<p class="note">No trials scored in both runs on the same input, so none compare with {since}.</p>'
     if not change.newly_failing and not change.newly_passing:
         return f'<p class="note">No case changed result since {since}.</p>'
-    if _corpus_changed(latest, previous):
-        verdict = (
-            "the corpus changed, so expectations may differ and the flips need not be the system"
-        )
+    if not change.testable:
+        verdict = f"too few flips to tell from run-to-run noise; it takes {MIN_TESTABLE_FLIPS}"
+    elif _corpus_changed(latest, previous):
+        verdict = f"{format_p_clause(change.p_value)}, but"
     elif change.significant:
-        verdict = "more than the run-to-run noise"
+        verdict = f"{format_p_clause(change.p_value)}, more than the run-to-run noise"
     else:
-        verdict = "within the run-to-run noise"
+        verdict = f"{format_p_clause(change.p_value)}, within the run-to-run noise"
+    if _corpus_changed(latest, previous):
+        # Holds however many flips there are: no digest shows edited expectations.
+        joiner = " " if change.testable else "; "
+        verdict += f"{joiner}the corpus changed, so expectations may differ and the flips need not be the system"
     parts = [
         f"<h3>{escape(CHANGED_HEADING)}</h3>",
         f'<p class="note">Against {since}, '
         f"{len(change.newly_failing)} trials went from pass to fail and "
-        f"{len(change.newly_passing)} from fail to pass (p = {escape(format_p(change.p_value))}, "
-        f"{verdict}).</p>",
+        f"{len(change.newly_passing)} from fail to pass ({escape(verdict)}).</p>",
     ]
-    for title, pairs in (
-        ("Newly failing", change.newly_failing),
-        ("Newly passing", change.newly_passing),
+    tag_changes = {
+        tag: shared_change(current=group, previous=previous.by_tag[tag], exclude_cases=exclude)
+        for tag, group in latest.by_tag.items()
+        if tag in previous.by_tag
+    }
+    for title, pairs, flips_of in (
+        ("Newly failing", change.newly_failing, attrgetter("newly_failing")),
+        ("Newly passing", change.newly_passing, attrgetter("newly_passing")),
     ):
-        if pairs:
-            items = "".join(
-                f"<li>{_case_label(latest, case_id, trial)}</li>" for case_id, trial in pairs
-            )
-            parts.append(f'<p>{escape(title)} ({len(pairs)})</p><ul class="cases">{items}</ul>')
+        if not pairs:
+            continue
+        by_tag = sorted(
+            ((tag, flips_of(c)) for tag, c in tag_changes.items() if flips_of(c)),
+            key=lambda item: (-len(item[1]), item[0]),
+        )
+        counted = {pair for _, grouped in by_tag for pair in grouped}
+        parts.append(f"<p>{escape(title)} ({len(pairs)})</p>")
+        parts.extend(
+            _flips_group(run=latest, heading=f"<code>{escape(tag)}</code>", pairs=grouped)
+            for tag, grouped in by_tag
+        )
+        if rest := [pair for pair in pairs if pair not in counted]:
+            parts.append(_flips_group(run=latest, heading=escape(NO_TAG_GROUP), pairs=rest))
     return "\n".join(parts)
+
+
+def _flips_group(*, run: RunSummary, heading: str, pairs: Sequence[tuple[str, int]]) -> str:
+    """Render flipped pairs as a collapsed list under an HTML ``heading`` and their count.
+
+    Each tag's group holds the flips its row in the group table counts, so the counts
+    agree. A case with several tags appears under each.
+    """
+    items = "".join(f"<li>{_case_id_label(run, case_id, trial)}</li>" for case_id, trial in pairs)
+    return (
+        f'<details class="flips"><summary>{heading} ({len(pairs)})</summary>'
+        f'<ul class="cases">{items}</ul></details>'
+    )
+
+
+def _case_id_label(run: RunSummary, case_id: str, trial: int) -> str:
+    """Render a case id, with its trial in a multi-trial run."""
+    label = f"<code>{escape(case_id)}</code>"
+    return f"{label} trial {trial}" if run.multi_trial else label
 
 
 def _case_label(run: RunSummary, case_id: str, trial: int) -> str:
     """Render a case id, its trial in a multi-trial run, and its tags."""
-    label = f"<code>{escape(case_id)}</code>"
-    if run.multi_trial:
-        label += f" trial {trial}"
+    label = _case_id_label(run, case_id, trial)
     tags = run.tags.get(case_id, ())
     if tags:
         label += f' <span class="note">{escape(", ".join(tags))}</span>'
@@ -462,6 +506,12 @@ def format_p(p_value: float) -> str:
         while decimals < P_VALUE_MAX_DECIMALS and round(p_value, decimals) == SIGNIFICANCE_LEVEL:
             decimals += 1
     return f"{p_value:.{decimals}f}"
+
+
+def format_p_clause(p_value: float) -> str:
+    """Render a p-value as a clause: ``p = 0.031``, or ``p < 0.001`` below the floor."""
+    text = format_p(p_value)
+    return f"p < {text[1:]}" if text.startswith("<") else f"p = {text}"
 
 
 def _table(
@@ -540,7 +590,7 @@ def _change_cells(
         _change_text_cell(change, colour=change.significant and not corpus_changed),
         _num(str(len(change.newly_failing))),
         _num(str(len(change.newly_passing))),
-        _num(format_p(change.p_value)),
+        _num(format_p(change.p_value) if change.testable else TOO_FEW_FLIPS),
     ]
 
 
@@ -600,7 +650,10 @@ def _document(body: str) -> str:
             "and says how many trials that is when either run scored others. Newly failing and "
             "newly passing count those trials that flipped each way, and p is the exact McNemar "
             "p-value of the two counts: the chance of a split at least this uneven if nothing "
-            f"changed. A change is coloured only when p is below {SIGNIFICANCE_LEVEL} and the corpus is "
+            f"changed. Below {MIN_TESTABLE_FLIPS} flips in total p cannot fall below "
+            f'{SIGNIFICANCE_LEVEL}, so the p column reads "{TOO_FEW_FLIPS}": that is a lack '
+            "of evidence either way, not a verdict of no change. A change is coloured only when "
+            f"p is below {SIGNIFICANCE_LEVEL} and the corpus is "
             "unchanged, since the record holds no digest of a case's expectations. A few "
             "flips each way between runs is normal noise; flaky cases are those that flipped "
             "more than once in the runs shown, counting only flips between consecutive runs with the same "
