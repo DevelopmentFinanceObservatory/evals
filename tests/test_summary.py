@@ -14,6 +14,7 @@ from dfo_evals.records import (
     Verdict,
 )
 from dfo_evals.summary import (
+    MIN_TESTABLE_FLIPS,
     GroupSummary,
     MissingHeadlineCheckError,
     RunSummary,
@@ -536,6 +537,30 @@ def test_mcnemar_p_is_the_exact_two_sided_binomial_tail(
     assert mcnemar_p(newly_failing=newly_failing, newly_passing=newly_passing) == pytest.approx(
         expected, abs=1e-6
     )
+
+
+def test_mcnemar_p_is_exact_at_large_counts() -> None:
+    # Reference value from scipy.stats.binomtest(9700, 19700, 0.5).
+    assert mcnemar_p(newly_failing=10_000, newly_passing=9_700) == pytest.approx(
+        0.0331453, abs=1e-6
+    )
+
+
+def test_six_flips_is_the_fewest_that_can_be_significant() -> None:
+    assert MIN_TESTABLE_FLIPS == 6
+    assert mcnemar_p(newly_failing=5, newly_passing=0) >= 0.05
+    assert mcnemar_p(newly_failing=6, newly_passing=0) < 0.05
+
+
+@pytest.mark.parametrize(("flips", "testable"), [(0, False), (5, False), (6, True)])
+def test_a_change_is_testable_from_six_flips(flips: int, testable: bool) -> None:
+    before = single_trial_group({f"c{i}": True for i in range(6)})
+    after = single_trial_group({f"c{i}": i >= flips for i in range(6)})
+
+    change = shared_change(current=after, previous=before)
+
+    assert change.flips == flips
+    assert change.testable is testable
 
 
 def test_mcnemar_p_rejects_a_negative_count() -> None:

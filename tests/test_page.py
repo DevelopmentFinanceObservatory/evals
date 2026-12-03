@@ -18,6 +18,7 @@ from dfo_evals.page import (
     NO_SHARED_TRIALS,
     RANGE_SEPARATOR,
     SAME_REVISION,
+    TOO_FEW_FLIPS,
     UNREADABLE_HEADING,
     build_page,
     main,
@@ -139,9 +140,17 @@ def test_the_group_table_lists_all_cases_first_then_tags_sorted(two_runs: Path) 
 def test_group_rows_show_rates_and_signed_change(two_runs: Path) -> None:
     page = build_page(root=two_runs).html
 
-    assert group_row(page, "All cases") == ["6", "50.0%", "0.0 pp", "1", "1", "1.000", "0"]
-    assert group_row(page, DAC) == ["4", "50.0%", "+25.0 pp", "0", "1", "1.000", "0"]
-    assert group_row(page, IMF) == ["2", "50.0%", f"{MINUS_SIGN}50.0 pp", "1", "0", "1.000", "0"]
+    assert group_row(page, "All cases") == ["6", "50.0%", "0.0 pp", "1", "1", TOO_FEW_FLIPS, "0"]
+    assert group_row(page, DAC) == ["4", "50.0%", "+25.0 pp", "0", "1", TOO_FEW_FLIPS, "0"]
+    assert group_row(page, IMF) == [
+        "2",
+        "50.0%",
+        f"{MINUS_SIGN}50.0 pp",
+        "1",
+        "0",
+        TOO_FEW_FLIPS,
+        "0",
+    ]
     # One flip each way is noise, so no change is coloured.
     assert 'class="num up"' not in page
     assert 'class="num down"' not in page
@@ -201,7 +210,7 @@ def test_a_change_of_corpus_keeps_the_change_over_cases_on_the_same_input(
         f"{MINUS_SIGN}100.0 pp over 1 trial",
         "1",
         "0",
-        "1.000",
+        TOO_FEW_FLIPS,
     ]
     note = f"{CORPUS_CHANGED}: 1 added, 1 removed, 1 with a new input"
     assert history_row(page, "night-002")[-1] == note
@@ -521,6 +530,25 @@ def test_a_significant_change_is_coloured_and_its_cases_listed(tmp_path: Path) -
     assert "Newly passing (6)" in changed
     assert "Newly failing" not in changed
     assert f"<code>{DAC}-0</code>" in changed
+
+
+def test_fewer_flips_than_a_significant_result_needs_show_no_p_value(tmp_path: Path) -> None:
+    # 5 pass to fail and none back: p = 0.0625 is the least five flips can reach.
+    save_run(tmp_path, day=1, passes={DAC: [True] * 5})
+    save_run(tmp_path, day=2, passes={DAC: [False] * 5})
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, DAC)[3:6] == ["5", "0", TOO_FEW_FLIPS]
+    assert history_row(page, "night-002")[4:7] == ["5", "0", TOO_FEW_FLIPS]
+    assert "0.062" not in page
+    changed = page[page.index(CHANGED_HEADING) : page.index("History of")]
+    assert "(too few flips to tell from run-to-run noise; it takes 6)" in changed
+
+
+def test_a_p_value_below_the_floor_reads_as_less_than() -> None:
+    assert page_module.format_p_clause(0.0001) == "p < 0.001"
+    assert page_module.format_p_clause(0.031) == "p = 0.031"
 
 
 def test_no_change_says_so_in_place_of_the_list(two_runs: Path) -> None:

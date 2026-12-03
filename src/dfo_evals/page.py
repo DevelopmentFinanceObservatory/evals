@@ -17,6 +17,7 @@ from typing import Final
 
 from dfo_evals.records import RecordSchemaError, iter_runs, read_run
 from dfo_evals.summary import (
+    MIN_TESTABLE_FLIPS,
     PERCENT_DECIMALS,
     SIGNIFICANCE_LEVEL,
     GroupSummary,
@@ -60,6 +61,9 @@ FLAKY_HEADING: Final = "Flaky cases"
 P_VALUE_DECIMALS: Final = 3
 P_VALUE_FLOOR: Final = 10**-P_VALUE_DECIMALS
 P_VALUE_MAX_DECIMALS: Final = 20
+# A p cell for a change with fewer flips than any significant result needs, where a
+# p-value of 1.000 would read as a verdict rather than a lack of evidence.
+TOO_FEW_FLIPS: Final = "too few flips"
 PASS_MARK: Final = "P"
 FAIL_MARK: Final = "F"
 UNSCORED_MARK: Final = "\N{MIDDLE DOT}"
@@ -382,20 +386,22 @@ def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
         return f'<p class="note">No trials scored in both runs on the same input, so none compare with {since}.</p>'
     if not change.newly_failing and not change.newly_passing:
         return f'<p class="note">No case changed result since {since}.</p>'
-    if _corpus_changed(latest, previous):
+    if not change.testable:
+        verdict = f"too few flips to tell from run-to-run noise; it takes {MIN_TESTABLE_FLIPS}"
+    elif _corpus_changed(latest, previous):
         verdict = (
-            "the corpus changed, so expectations may differ and the flips need not be the system"
+            f"{format_p_clause(change.p_value)}, but the corpus changed, so expectations may "
+            "differ and the flips need not be the system"
         )
     elif change.significant:
-        verdict = "more than the run-to-run noise"
+        verdict = f"{format_p_clause(change.p_value)}, more than the run-to-run noise"
     else:
-        verdict = "within the run-to-run noise"
+        verdict = f"{format_p_clause(change.p_value)}, within the run-to-run noise"
     parts = [
         f"<h3>{escape(CHANGED_HEADING)}</h3>",
         f'<p class="note">Against {since}, '
         f"{len(change.newly_failing)} trials went from pass to fail and "
-        f"{len(change.newly_passing)} from fail to pass (p = {escape(format_p(change.p_value))}, "
-        f"{verdict}).</p>",
+        f"{len(change.newly_passing)} from fail to pass ({escape(verdict)}).</p>",
     ]
     for title, pairs in (
         ("Newly failing", change.newly_failing),
@@ -462,6 +468,12 @@ def format_p(p_value: float) -> str:
         while decimals < P_VALUE_MAX_DECIMALS and round(p_value, decimals) == SIGNIFICANCE_LEVEL:
             decimals += 1
     return f"{p_value:.{decimals}f}"
+
+
+def format_p_clause(p_value: float) -> str:
+    """Render a p-value as a clause: ``p = 0.031``, or ``p < 0.001`` below the floor."""
+    text = format_p(p_value)
+    return f"p < {text[1:]}" if text.startswith("<") else f"p = {text}"
 
 
 def _table(
@@ -540,7 +552,7 @@ def _change_cells(
         _change_text_cell(change, colour=change.significant and not corpus_changed),
         _num(str(len(change.newly_failing))),
         _num(str(len(change.newly_passing))),
-        _num(format_p(change.p_value)),
+        _num(format_p(change.p_value) if change.testable else TOO_FEW_FLIPS),
     ]
 
 
@@ -600,7 +612,10 @@ def _document(body: str) -> str:
             "and says how many trials that is when either run scored others. Newly failing and "
             "newly passing count those trials that flipped each way, and p is the exact McNemar "
             "p-value of the two counts: the chance of a split at least this uneven if nothing "
-            f"changed. A change is coloured only when p is below {SIGNIFICANCE_LEVEL} and the corpus is "
+            f"changed. Below {MIN_TESTABLE_FLIPS} flips in total p cannot fall below "
+            f'{SIGNIFICANCE_LEVEL}, so the p column reads "{TOO_FEW_FLIPS}": that is a lack '
+            "of evidence either way, not a verdict of no change. A change is coloured only when "
+            f"p is below {SIGNIFICANCE_LEVEL} and the corpus is "
             "unchanged, since the record holds no digest of a case's expectations. A few "
             "flips each way between runs is normal noise; flaky cases are those that flipped "
             "more than once in the runs shown, counting only flips between consecutive runs with the same "

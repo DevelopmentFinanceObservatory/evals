@@ -25,7 +25,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
-from math import comb
+from functools import cached_property
 from typing import Final
 
 from dfo_evals.records import (
@@ -402,8 +402,29 @@ def mcnemar_p(*, newly_failing: int, newly_passing: int) -> float:
         raise ValueError(f"negative discordant count: {newly_failing}, {newly_passing}")
     discordant = newly_failing + newly_passing
     smaller = min(newly_failing, newly_passing)
-    tail = sum(comb(discordant, k) for k in range(smaller + 1))
+    # Each binomial coefficient follows from the one before, so the tail costs one
+    # multiply and divide per term instead of a fresh comb() each.
+    term = tail = 1
+    for k in range(smaller):
+        term = term * (discordant - k) // (k + 1)
+        tail += term
     return min(1.0, 2 * tail / 2**discordant)
+
+
+def _min_testable_flips(level: float) -> int:
+    """Fewest discordant pairs whose most uneven split has a p-value below ``level``.
+
+    With n pairs all flipped one way, the exact two-sided p-value is ``2 / 2**n``, the
+    smallest it can be. Fewer pairs than this can never be significant.
+    """
+    flips = 1
+    while mcnemar_p(newly_failing=flips, newly_passing=0) >= level:
+        flips += 1
+    return flips
+
+
+MIN_TESTABLE_FLIPS: Final = _min_testable_flips(SIGNIFICANCE_LEVEL)
+"""Fewest flips in total whose p-value can fall below ``SIGNIFICANCE_LEVEL`` (6 at 0.05)."""
 
 
 @dataclass(frozen=True)
@@ -427,6 +448,16 @@ class SharedChange:
     newly_passing: tuple[tuple[str, int], ...] = ()
 
     @property
+    def flips(self) -> int:
+        """Shared pairs that flipped either way."""
+        return len(self.newly_failing) + len(self.newly_passing)
+
+    @property
+    def testable(self) -> bool:
+        """Whether there are enough flips for the p-value to fall below the level."""
+        return self.flips >= MIN_TESTABLE_FLIPS
+
+    @cached_property
     def p_value(self) -> float:
         """Exact McNemar p-value of the flip counts."""
         return mcnemar_p(
