@@ -20,6 +20,7 @@ from dfo_evals.page import (
     SAME_REVISION,
     TOO_FEW_FLIPS,
     UNREADABLE_HEADING,
+    UNTAGGED,
     build_page,
     main,
 )
@@ -562,6 +563,48 @@ def test_too_few_flips_after_a_corpus_change_keeps_the_corpus_caveat(tmp_path: P
 def test_a_p_value_below_the_floor_reads_as_less_than() -> None:
     assert page_module.format_p_clause(0.0001) == "p < 0.001"
     assert page_module.format_p_clause(0.031) == "p = 0.031"
+
+
+def test_flipped_cases_are_grouped_by_tag_in_collapsed_lists(tmp_path: Path) -> None:
+    cases = {
+        "a": (DAC,),
+        "b": (DAC,),
+        "c": (IMF,),
+        "both": (DAC, IMF),
+        "loose": (),
+        "<x>": ("t&<",),
+    }
+    for day, passed in ((1, True), (2, False)):
+        save_results(
+            tmp_path,
+            day=day,
+            results=tuple(
+                make_case(case_id=case_id, passed=passed, tags=tags)
+                for case_id, tags in cases.items()
+            ),
+        )
+
+    page = build_page(root=tmp_path).html
+
+    changed = page[page.index(CHANGED_HEADING) : page.index("History of")]
+    summaries = re.findall(r"<summary>(.*?)</summary>", changed)
+    # Largest group first; a case with two tags is under each, as in the group table.
+    assert summaries == [
+        f"<code>{DAC}</code> (3)",
+        f"<code>{IMF}</code> (2)",
+        "<code>t&amp;&lt;</code> (1)",
+        f"<code>{UNTAGGED}</code> (1)",
+    ]
+    assert group_row(page, DAC)[3] == "3"
+    dac = changed[changed.index(f"<code>{DAC}</code> (3)") :].split("</details>")[0]
+    assert re.findall(r"<li>(.*?)</li>", dac) == [
+        "<code>a</code>",
+        "<code>b</code>",
+        "<code>both</code>",
+    ]
+    assert "<code>&lt;x&gt;</code>" in changed
+    assert '<details class="flips">' in changed
+    assert "<details open" not in changed
 
 
 def test_no_change_says_so_in_place_of_the_list(two_runs: Path) -> None:
