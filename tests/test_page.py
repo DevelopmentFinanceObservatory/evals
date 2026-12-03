@@ -546,6 +546,19 @@ def test_fewer_flips_than_a_significant_result_needs_show_no_p_value(tmp_path: P
     assert "(too few flips to tell from run-to-run noise; it takes 6)" in changed
 
 
+def test_too_few_flips_after_a_corpus_change_keeps_the_corpus_caveat(tmp_path: Path) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True, True]})
+    save_run(tmp_path, day=2, passes={DAC: [False, True]}, dataset_digest="sha256:other")
+
+    page = build_page(root=tmp_path).html
+
+    changed = page[page.index(CHANGED_HEADING) : page.index("History of")]
+    assert (
+        "(too few flips to tell from run-to-run noise; it takes 6; the corpus changed, so "
+        "expectations may differ and the flips need not be the system)"
+    ) in changed
+
+
 def test_a_p_value_below_the_floor_reads_as_less_than() -> None:
     assert page_module.format_p_clause(0.0001) == "p < 0.001"
     assert page_module.format_p_clause(0.031) == "p = 0.031"

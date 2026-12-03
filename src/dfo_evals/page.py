@@ -389,14 +389,15 @@ def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
     if not change.testable:
         verdict = f"too few flips to tell from run-to-run noise; it takes {MIN_TESTABLE_FLIPS}"
     elif _corpus_changed(latest, previous):
-        verdict = (
-            f"{format_p_clause(change.p_value)}, but the corpus changed, so expectations may "
-            "differ and the flips need not be the system"
-        )
+        verdict = f"{format_p_clause(change.p_value)}, but"
     elif change.significant:
         verdict = f"{format_p_clause(change.p_value)}, more than the run-to-run noise"
     else:
         verdict = f"{format_p_clause(change.p_value)}, within the run-to-run noise"
+    if _corpus_changed(latest, previous):
+        # Holds however many flips there are: no digest shows edited expectations.
+        joiner = " " if change.testable else "; "
+        verdict += f"{joiner}the corpus changed, so expectations may differ and the flips need not be the system"
     parts = [
         f"<h3>{escape(CHANGED_HEADING)}</h3>",
         f'<p class="note">Against {since}, '
