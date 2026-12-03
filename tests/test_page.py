@@ -16,11 +16,11 @@ from dfo_evals.page import (
     MINUS_SIGN,
     NO_PREVIOUS,
     NO_SHARED_TRIALS,
+    NO_TAG_GROUP,
     RANGE_SEPARATOR,
     SAME_REVISION,
     TOO_FEW_FLIPS,
     UNREADABLE_HEADING,
-    UNTAGGED,
     build_page,
     main,
 )
@@ -593,7 +593,7 @@ def test_flipped_cases_are_grouped_by_tag_in_collapsed_lists(tmp_path: Path) -> 
         f"<code>{DAC}</code> (3)",
         f"<code>{IMF}</code> (2)",
         "<code>t&amp;&lt;</code> (1)",
-        f"<code>{UNTAGGED}</code> (1)",
+        f"{NO_TAG_GROUP} (1)",
     ]
     assert group_row(page, DAC)[3] == "3"
     dac = changed[changed.index(f"<code>{DAC}</code> (3)") :].split("</details>")[0]
@@ -605,6 +605,31 @@ def test_flipped_cases_are_grouped_by_tag_in_collapsed_lists(tmp_path: Path) -> 
     assert "<code>&lt;x&gt;</code>" in changed
     assert '<details class="flips">' in changed
     assert "<details open" not in changed
+
+
+def test_each_tag_group_holds_the_flips_its_row_counts(tmp_path: Path) -> None:
+    # "moved" changes tag, "grown" gains one, and "named" has a tag spelled like the
+    # fallback group, against an untagged case.
+    before = (("moved", ("A",)), ("grown", ("A",)), ("named", ("untagged",)), ("bare", ()))
+    after = (("moved", ("B",)), ("grown", ("A", "N")), ("named", ("untagged",)), ("bare", ()))
+    for day, cases, passed in ((1, before, True), (2, after, False)):
+        save_results(
+            tmp_path,
+            day=day,
+            results=tuple(
+                make_case(case_id=case_id, passed=passed, tags=tags) for case_id, tags in cases
+            ),
+        )
+
+    page = build_page(root=tmp_path).html
+
+    changed = page[page.index(CHANGED_HEADING) : page.index("History of")]
+    summaries = re.findall(r"<summary>(.*?)</summary>", changed)
+    assert summaries == ["<code>A</code> (1)", "<code>untagged</code> (1)", f"{NO_TAG_GROUP} (2)"]
+    for tag in ("A", "untagged"):
+        assert group_row(page, tag)[3] == "1"
+    rest = changed[changed.index(NO_TAG_GROUP) :].split("</details>")[0]
+    assert re.findall(r"<li>(.*?)</li>", rest) == ["<code>bare</code>", "<code>moved</code>"]
 
 
 def test_no_change_says_so_in_place_of_the_list(two_runs: Path) -> None:

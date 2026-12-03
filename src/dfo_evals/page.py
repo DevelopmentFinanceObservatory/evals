@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
+from operator import attrgetter
 from pathlib import Path
 from typing import Final
 
@@ -58,8 +59,9 @@ SHARED_TRIALS: Final = "trials"
 UNREADABLE_HEADING: Final = "Unreadable runs"
 CHANGED_HEADING: Final = "Changed since the previous run"
 FLAKY_HEADING: Final = "Flaky cases"
-# The group of a flipped case that has no tags.
-UNTAGGED: Final = "untagged"
+# The last group of flipped cases: flips no tag row counts, such as an untagged case or
+# one whose tags differ between the runs. Plain text, so no tag can be mistaken for it.
+NO_TAG_GROUP: Final = "Not counted in any tag row"
 P_VALUE_DECIMALS: Final = 3
 P_VALUE_FLOOR: Final = 10**-P_VALUE_DECIMALS
 P_VALUE_MAX_DECIMALS: Final = 20
@@ -381,10 +383,9 @@ def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
     """List the cases whose result flipped since the previous run, each way."""
     if previous is None or _incomparable(latest, previous) is not None:
         return ""
+    exclude = changed_inputs(current=latest, previous=previous)
     change = shared_change(
-        current=latest.all_cases,
-        previous=previous.all_cases,
-        exclude_cases=changed_inputs(current=latest, previous=previous),
+        current=latest.all_cases, previous=previous.all_cases, exclude_cases=exclude
     )
     since = f"<code>{escape(previous.manifest.run_id)}</code>"
     if change.trials == 0:
@@ -409,51 +410,54 @@ def _changed_section(*, latest: RunSummary, previous: RunSummary | None) -> str:
         f"{len(change.newly_failing)} trials went from pass to fail and "
         f"{len(change.newly_passing)} from fail to pass ({escape(verdict)}).</p>",
     ]
-    for title, pairs in (
-        ("Newly failing", change.newly_failing),
-        ("Newly passing", change.newly_passing),
+    tag_changes = {
+        tag: shared_change(current=group, previous=previous.by_tag[tag], exclude_cases=exclude)
+        for tag, group in latest.by_tag.items()
+        if tag in previous.by_tag
+    }
+    for title, pairs, flips_of in (
+        ("Newly failing", change.newly_failing, attrgetter("newly_failing")),
+        ("Newly passing", change.newly_passing, attrgetter("newly_passing")),
     ):
-        if pairs:
-            parts.append(f"<p>{escape(title)} ({len(pairs)})</p>")
-            parts.extend(
-                _flips_group(run=latest, tag=tag, pairs=grouped)
-                for tag, grouped in _by_tag(latest, pairs)
-            )
+        if not pairs:
+            continue
+        by_tag = sorted(
+            ((tag, flips_of(c)) for tag, c in tag_changes.items() if flips_of(c)),
+            key=lambda item: (-len(item[1]), item[0]),
+        )
+        counted = {pair for _, grouped in by_tag for pair in grouped}
+        parts.append(f"<p>{escape(title)} ({len(pairs)})</p>")
+        parts.extend(
+            _flips_group(run=latest, heading=f"<code>{escape(tag)}</code>", pairs=grouped)
+            for tag, grouped in by_tag
+        )
+        if rest := [pair for pair in pairs if pair not in counted]:
+            parts.append(_flips_group(run=latest, heading=escape(NO_TAG_GROUP), pairs=rest))
     return "\n".join(parts)
 
 
-def _by_tag(
-    run: RunSummary, pairs: Sequence[tuple[str, int]]
-) -> list[tuple[str, list[tuple[str, int]]]]:
-    """Group flipped pairs under each of their case's tags, largest group first.
+def _flips_group(*, run: RunSummary, heading: str, pairs: Sequence[tuple[str, int]]) -> str:
+    """Render flipped pairs as a collapsed list under an HTML ``heading`` and their count.
 
-    A case with several tags appears under each, as in the group table, so each group's
-    count matches its row there. A case without tags goes under ``UNTAGGED``.
+    Each tag's group holds the flips its row in the group table counts, so the counts
+    agree. A case with several tags appears under each.
     """
-    groups: dict[str, list[tuple[str, int]]] = {}
-    for pair in pairs:
-        for tag in run.tags.get(pair[0]) or (UNTAGGED,):
-            groups.setdefault(tag, []).append(pair)
-    return sorted(groups.items(), key=lambda item: (-len(item[1]), item[0]))
-
-
-def _flips_group(*, run: RunSummary, tag: str, pairs: Sequence[tuple[str, int]]) -> str:
-    """Render one tag's flipped pairs as a collapsed list headed by the tag and count."""
-    items = "".join(
-        f"<li><code>{escape(case_id)}</code>{f' trial {trial}' if run.multi_trial else ''}</li>"
-        for case_id, trial in pairs
-    )
+    items = "".join(f"<li>{_case_id_label(run, case_id, trial)}</li>" for case_id, trial in pairs)
     return (
-        f'<details class="flips"><summary><code>{escape(tag)}</code> ({len(pairs)})</summary>'
+        f'<details class="flips"><summary>{heading} ({len(pairs)})</summary>'
         f'<ul class="cases">{items}</ul></details>'
     )
 
 
+def _case_id_label(run: RunSummary, case_id: str, trial: int) -> str:
+    """Render a case id, with its trial in a multi-trial run."""
+    label = f"<code>{escape(case_id)}</code>"
+    return f"{label} trial {trial}" if run.multi_trial else label
+
+
 def _case_label(run: RunSummary, case_id: str, trial: int) -> str:
     """Render a case id, its trial in a multi-trial run, and its tags."""
-    label = f"<code>{escape(case_id)}</code>"
-    if run.multi_trial:
-        label += f" trial {trial}"
+    label = _case_id_label(run, case_id, trial)
     tags = run.tags.get(case_id, ())
     if tags:
         label += f' <span class="note">{escape(", ".join(tags))}</span>'
