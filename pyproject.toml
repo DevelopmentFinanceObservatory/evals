@@ -47,8 +47,8 @@ dev = [
 # `exclude-newer-package = { langfuse = false }`, removed once the window passes.
 exclude-newer = "3 days"
 # uv 0.9.17 added relative exclude-newer windows, which uv.lock records as
-# `exclude-newer-span`.
-required-version = ">=0.9.17"
+# `exclude-newer-span`, and 0.9.25 added the `false` exemption above.
+required-version = ">=0.9.25"
 
 [tool.ruff]
 # Component suites run on 3.12 (apis) and 3.13 (ai), so the library targets the lower bound.
