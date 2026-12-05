@@ -14,11 +14,16 @@ from dfo_evals.records import (
     Verdict,
 )
 from dfo_evals.summary import (
+    MIN_TESTABLE_FLIPS,
     GroupSummary,
     MissingHeadlineCheckError,
+    RunSummary,
     SharedChange,
     TrialOutcome,
+    changed_inputs,
     chronological,
+    flaky_trials,
+    mcnemar_p,
     shared_change,
     summarise_run,
     trial_outcome,
@@ -295,7 +300,7 @@ def test_change_is_the_success_rate_difference_in_percentage_points() -> None:
     after = group(passes=2, fully_scored_passes=2, cases_passing_all=2)
 
     assert shared_change(current=after, previous=before) == SharedChange(
-        change_pp=50.0, trials=2, partial=False
+        change_pp=50.0, trials=2, partial=False, newly_passing=(("case-1", 1),)
     )
     assert shared_change(current=before, previous=after).change_pp == -50.0
 
@@ -450,7 +455,7 @@ def test_change_is_taken_over_the_trials_both_runs_scored() -> None:
 
     # Over a and b: 50% before, 100% after, though the whole groups read 33.3% and 66.7%.
     assert shared_change(current=after, previous=before) == SharedChange(
-        change_pp=50.0, trials=2, partial=True
+        change_pp=50.0, trials=2, partial=True, newly_passing=(("b", 1),)
     )
 
 
@@ -459,7 +464,7 @@ def test_a_change_over_a_subset_of_one_run_is_partial() -> None:
     after = single_trial_group({"a": False})
 
     assert shared_change(current=after, previous=before) == SharedChange(
-        change_pp=-100.0, trials=1, partial=True
+        change_pp=-100.0, trials=1, partial=True, newly_failing=(("a", 1),)
     )
 
 
@@ -508,5 +513,180 @@ def test_a_partial_change_is_rounded_once() -> None:
     after = single_trial_group({"a": True, "b": True, "c": False})
 
     assert shared_change(current=after, previous=before) == SharedChange(
-        change_pp=33.3, trials=3, partial=True
+        change_pp=33.3, trials=3, partial=True, newly_passing=(("b", 1),)
     )
+
+
+@pytest.mark.parametrize(
+    ("newly_failing", "newly_passing", "expected"),
+    [
+        (0, 0, 1.0),
+        (1, 1, 1.0),
+        (1, 0, 1.0),
+        (3, 0, 0.25),
+        (5, 0, 0.0625),
+        # The 1 to 2 Dec 2026 apis-search nightly: 28 pass to fail, 8 fail to pass.
+        # Reference values from scipy.stats.binomtest.
+        (28, 8, 0.0011932),
+        (8, 28, 0.0011932),
+    ],
+)
+def test_mcnemar_p_is_the_exact_two_sided_binomial_tail(
+    newly_failing: int, newly_passing: int, expected: float
+) -> None:
+    assert mcnemar_p(newly_failing=newly_failing, newly_passing=newly_passing) == pytest.approx(
+        expected, abs=1e-6
+    )
+
+
+def test_mcnemar_p_is_exact_at_large_counts() -> None:
+    # Reference value from scipy.stats.binomtest(9700, 19700, 0.5).
+    assert mcnemar_p(newly_failing=10_000, newly_passing=9_700) == pytest.approx(
+        0.0331453, abs=1e-6
+    )
+
+
+def test_six_flips_is_the_fewest_that_can_be_significant() -> None:
+    assert MIN_TESTABLE_FLIPS == 6
+    assert mcnemar_p(newly_failing=5, newly_passing=0) >= 0.05
+    assert mcnemar_p(newly_failing=6, newly_passing=0) < 0.05
+
+
+@pytest.mark.parametrize(("flips", "testable"), [(0, False), (5, False), (6, True)])
+def test_a_change_is_testable_from_six_flips(flips: int, testable: bool) -> None:
+    before = single_trial_group({f"c{i}": True for i in range(6)})
+    after = single_trial_group({f"c{i}": i >= flips for i in range(6)})
+
+    change = shared_change(current=after, previous=before)
+
+    assert change.flips == flips
+    assert change.testable is testable
+
+
+def test_mcnemar_p_rejects_a_negative_count() -> None:
+    with pytest.raises(ValueError, match="negative"):
+        mcnemar_p(newly_failing=-1, newly_passing=0)
+
+
+def test_a_change_names_the_pairs_that_flipped_and_tests_them() -> None:
+    before = single_trial_group({f"p{i}": True for i in range(6)} | {"f": False})
+    after = single_trial_group({f"p{i}": False for i in range(6)} | {"f": True})
+
+    change = shared_change(current=after, previous=before)
+
+    assert change.newly_failing == tuple((f"p{i}", 1) for i in range(6))
+    assert change.newly_passing == (("f", 1),)
+    assert change.p_value == pytest.approx(0.125)
+    assert not change.significant
+
+
+def test_a_large_one_sided_flip_is_significant() -> None:
+    before = single_trial_group({f"c{i}": True for i in range(6)})
+    after = single_trial_group({f"c{i}": False for i in range(6)})
+
+    change = shared_change(current=after, previous=before)
+
+    assert change.p_value == pytest.approx(0.03125)
+    assert change.significant
+
+
+def test_cases_left_out_do_not_pair() -> None:
+    before = single_trial_group({"a": True, "b": True})
+    after = single_trial_group({"a": False, "b": True})
+
+    assert shared_change(
+        current=after, previous=before, exclude_cases=frozenset({"a"})
+    ) == SharedChange(change_pp=0.0, trials=1, partial=True)
+
+
+def run_of(
+    outcomes: dict[str, bool],
+    *,
+    day: int,
+    inputs: dict[str, str] | None = None,
+    headline_check: str = HEADLINE,
+) -> RunSummary:
+    """A scored single-trial run on day ``day`` with per-case input digests."""
+    inputs = inputs or {}
+    results = tuple(
+        CaseResult(
+            case_id=case_id,
+            trial=1,
+            input_digest=inputs.get(case_id, "sha256:input"),
+            checks=(
+                CheckResult(name=headline_check, verdict=Verdict.PASS if ok else Verdict.FAIL),
+            ),
+            duration_s=1.0,
+            cost_usd=None,
+        )
+        for case_id, ok in outcomes.items()
+    )
+    return summarise_run(
+        run=make_run(
+            *results,
+            run_id=f"run-{day}",
+            started_at=STARTED_AT + timedelta(days=day),
+            headline_check=headline_check,
+        )
+    )
+
+
+def test_changed_inputs_names_cases_held_by_both_runs_with_another_input() -> None:
+    before = run_of({"a": True, "b": True, "gone": True}, day=1)
+    after = run_of({"a": True, "b": True, "new": True}, day=2, inputs={"b": "sha256:edited"})
+
+    assert changed_inputs(current=after, previous=before) == frozenset({"b"})
+
+
+def test_a_trial_flipping_back_and_forth_is_flaky_and_one_flip_is_not() -> None:
+    runs = [
+        run_of({"flaky": True, "stepped": True, "steady": True}, day=1),
+        run_of({"flaky": False, "stepped": False, "steady": True}, day=2),
+        run_of({"flaky": True, "stepped": False, "steady": True}, day=3),
+    ]
+
+    assert [(t.case_id, t.flips, t.outcomes) for t in flaky_trials(runs)] == [
+        ("flaky", 2, (True, False, True))
+    ]
+
+
+def test_a_flip_across_an_input_or_headline_change_does_not_count() -> None:
+    runs = [
+        run_of({"a": True, "b": True}, day=1),
+        run_of({"a": False, "b": False}, day=2, inputs={"a": "sha256:edited"}),
+        run_of({"a": True, "b": True}, day=3, inputs={"a": "sha256:edited"}, headline_check="v2"),
+    ]
+
+    assert flaky_trials(runs) == ()
+
+
+def test_a_run_missing_a_trial_shows_it_unscored_and_breaks_the_chain() -> None:
+    runs = [
+        run_of({"a": True}, day=1),
+        run_of({"b": True}, day=2),
+        run_of({"a": False}, day=3),
+        run_of({"a": True}, day=4),
+        run_of({"a": False}, day=5),
+    ]
+
+    (only,) = flaky_trials(runs)
+    assert only.outcomes == (True, None, False, True, False)
+    assert only.flips == 2
+
+
+def test_a_flip_across_a_corpus_change_does_not_count() -> None:
+    first, second, third = (
+        run_of({"a": True}, day=1),
+        run_of({"a": False}, day=2),
+        run_of({"a": True}, day=3),
+    )
+    third = RunSummary(
+        manifest=third.manifest.model_copy(update={"dataset_digest": "sha256:edited"}),
+        trials_per_case=third.trials_per_case,
+        all_cases=third.all_cases,
+        by_tag=third.by_tag,
+        input_digests=third.input_digests,
+        tags=third.tags,
+    )
+
+    assert flaky_trials([first, second, third]) == ()
