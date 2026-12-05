@@ -40,3 +40,7 @@ updates:
       uv-security:
         applies-to: security-updates
         patterns: ["*"]
+    ignore:
+      # uv-build is the build backend; its requirement caps are widened by hand,
+      # because each release would otherwise open one ungrouped PR per project.
+      - dependency-name: uv-build
