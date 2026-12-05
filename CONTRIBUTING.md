@@ -19,7 +19,7 @@ just check    # lint, type check, test: CI's lint and test jobs
 just format   # apply ruff fixes and formatting
 ```
 
-CI runs `lint`, `test` and `test-lowest` on every ready pull request, with `test` on Python 3.12 and 3.13. `just check` covers `lint` and `test` on the Python in `.python-version` (3.12). CI skips draft pull requests.
+CI runs `lint`, `test`, `test-lowest` and `workflow-lint` on every ready pull request, with `test` on Python 3.12 and 3.13. The `ci` job passes only when all of them pass, and it is the check the `dev` and `main` rulesets require. `just check` covers `lint`, `test` and `workflow-lint` on the Python in `.python-version` (3.12); `workflow-lint` runs actionlint in Docker and zizmor through `uvx`. CI skips draft pull requests.
 
 `test-lowest` runs the tests against the lowest versions of the direct dependencies that `pyproject.toml` allows. To reproduce it locally:
 
@@ -30,6 +30,10 @@ uv run --resolution lowest-direct --all-extras --isolated pytest
 This runs in a temporary environment on the Python in `.python-version`, as the CI job does on 3.12, and leaves `uv.lock` and `.venv` as they are. The `dev` group already holds both extras, so `--all-extras` installs the same packages the CI job does.
 
 Pre-commit runs ruff, `ty`, codespell, actionlint, and mdformat. Ruff and `ty` settings are in `pyproject.toml`.
+
+## Dependencies
+
+`uv lock` takes only distributions uploaded at least three days ago (`exclude-newer` in `pyproject.toml`). To take a security fix released inside that window, add the package to `exclude-newer-package` in `[tool.uv]`, for example `exclude-newer-package = { langfuse = false }`, relock, and remove the entry once the window has passed. Dependabot opens one grouped pull request a week for Python packages and one for GitHub Actions, each version at least seven days old.
 
 ## Branches and commits
 

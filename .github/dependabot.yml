@@ -1,0 +1,24 @@
+# Weekly updates, one grouped pull request per ecosystem. The seven-day cooldown
+# is longer than the three-day `exclude-newer` window in pyproject.toml, so uv
+# accepts every version Dependabot proposes.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      python:
+        patterns: ["*"]

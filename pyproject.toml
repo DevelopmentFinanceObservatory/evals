@@ -37,6 +37,15 @@ dev = [
     "pre-commit>=4.6.0",
 ]
 
+[tool.uv]
+# uv resolves only distributions uploaded at least three days ago, so a bad
+# upstream release has time to be yanked before `uv lock` can pick it up. The
+# window is shorter than Dependabot's seven-day cooldown in
+# .github/dependabot.yml, so every version Dependabot proposes is one uv will
+# lock. A security fix younger than the window needs its own entry, such as
+# `exclude-newer-package = { langfuse = false }`, removed once the window passes.
+exclude-newer = "3 days"
+
 [tool.ruff]
 # Component suites run on 3.12 (apis) and 3.13 (ai), so the library targets the lower bound.
 target-version = "py312"

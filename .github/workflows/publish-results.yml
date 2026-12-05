@@ -1,3 +1,9 @@
+# Builds the eval results page from the run records and writes it to the dev
+# eval runs bucket. The job runs in the GitHub Environment `dev`, whose branch
+# policy admits only `dev` and which holds the variables `GCP_WIF_PROVIDER`,
+# `EVALS_RUNNER_SERVICE_ACCOUNT` and `EVAL_RESULTS_BUCKET`. The service
+# account's Workload Identity binding in dfo-infra
+# (infra/dfo-dev/apis/eval_runs.tf) admits only this repository's `dev` ref.
 name: Publish eval results
 
 on:
@@ -17,16 +23,34 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
+    environment: dev
     timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@v9.0.0
+      # An unset variable would reach the auth step as an empty string and fail
+      # there with a less direct message.
+      - name: Environment variables are set
+        env:
+          GCP_WIF_PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          EVALS_RUNNER_SERVICE_ACCOUNT: ${{ vars.EVALS_RUNNER_SERVICE_ACCOUNT }}
+          EVAL_RESULTS_BUCKET: ${{ vars.EVAL_RESULTS_BUCKET }}
+        run: |
+          missing=()
+          for name in GCP_WIF_PROVIDER EVALS_RUNNER_SERVICE_ACCOUNT EVAL_RESULTS_BUCKET; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::GitHub Environment dev is missing: ${missing[*]}"
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -35,10 +59,12 @@ jobs:
         run: uv sync --locked --no-dev --extra storage
 
       - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@v3
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          workload_identity_provider: projects/41292283861/locations/global/workloadIdentityPools/github-pool/providers/github
-          service_account: dfo-dev-evals-runner@dev-fin-observatory.iam.gserviceaccount.com
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.EVALS_RUNNER_SERVICE_ACCOUNT }}
 
       - name: Publish the results page
-        run: uv run --no-sync python -m dfo_evals.publish --bucket dfo-dev-eval-runs-dev-fin-observatory
+        env:
+          EVAL_RESULTS_BUCKET: ${{ vars.EVAL_RESULTS_BUCKET }}
+        run: uv run --no-sync python -m dfo_evals.publish --bucket "$EVAL_RESULTS_BUCKET"
