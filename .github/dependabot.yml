@@ -1,8 +1,9 @@
 # Weekly updates, grouped per ecosystem into minor-and-patch and major pull
-# requests for version updates, plus one for security updates. The seven-day cooldown
-# is longer than the three-day `exclude-newer` window in pyproject.toml, so uv
-# accepts every version a version update proposes. Security updates skip the
-# cooldown; CONTRIBUTING.md, "Dependencies", covers a fix younger than the window.
+# requests for version updates; uv also has a group for security updates. The
+# seven-day cooldown is longer than the three-day `exclude-newer` window in
+# pyproject.toml, so uv accepts every version a version update proposes.
+# Security updates skip the cooldown; CONTRIBUTING.md, "Dependencies", covers
+# a fix younger than the window.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -19,9 +20,6 @@ updates:
       github-actions-major:
         applies-to: version-updates
         update-types: [major]
-        patterns: ["*"]
-      github-actions-security:
-        applies-to: security-updates
         patterns: ["*"]
 
   - package-ecosystem: uv
