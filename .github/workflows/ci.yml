@@ -148,7 +148,8 @@ jobs:
 
   # actionlint runs by image digest and zizmor by release, the versions
   # `just workflow-lint` runs. zizmor runs offline, so the gate depends on no
-  # outside advisory data.
+  # outside advisory data. Dependabot reads neither pin, so bump both here and
+  # in the justfile by hand.
   workflow-lint:
     # `edited` also fires on closed PRs, which need no checks.
     if: github.event.pull_request.draft != true && github.event.pull_request.state != 'closed'
@@ -168,7 +169,7 @@ jobs:
       - name: zizmor
         run: pipx run --spec zizmor==1.33.1 zizmor --offline .github
 
-  # The one check the dev and main rulesets require, so a renamed or added
+  # The one check a branch ruleset needs to require, so a renamed or added
   # matrix entry needs no ruleset change. A skipped required check counts as
   # passed, so this job runs whenever the others could, and fails when any job
   # it needs failed, was cancelled or was skipped.

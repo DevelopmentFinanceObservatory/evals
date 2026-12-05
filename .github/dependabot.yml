@@ -1,6 +1,7 @@
 # Weekly updates, one grouped pull request per ecosystem. The seven-day cooldown
 # is longer than the three-day `exclude-newer` window in pyproject.toml, so uv
-# accepts every version Dependabot proposes.
+# accepts every version a version update proposes. Security updates skip the
+# cooldown; CONTRIBUTING.md, "Dependencies", covers a fix younger than the window.
 version: 2
 updates:
   - package-ecosystem: github-actions

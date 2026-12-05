@@ -19,7 +19,7 @@ just check    # lint, type check, test: CI's lint and test jobs
 just format   # apply ruff fixes and formatting
 ```
 
-CI runs `lint`, `test`, `test-lowest` and `workflow-lint` on every ready pull request, with `test` on Python 3.12 and 3.13. The `ci` job passes only when all of them pass, and it is the check the `dev` and `main` rulesets require. `just check` covers `lint`, `test` and `workflow-lint` on the Python in `.python-version` (3.12); `workflow-lint` runs actionlint in Docker and zizmor through `uvx`. CI skips draft pull requests.
+CI runs `lint`, `test`, `test-lowest` and `workflow-lint` on every ready pull request, with `test` on Python 3.12 and 3.13. The `ci` job passes only when all of them pass, so a branch ruleset needs to require only `ci`. `just check` covers `lint`, `test` and `workflow-lint` on the Python in `.python-version` (3.12); `workflow-lint` runs actionlint in Docker and zizmor through `uvx`. CI skips draft pull requests.
 
 `test-lowest` runs the tests against the lowest versions of the direct dependencies that `pyproject.toml` allows. To reproduce it locally:
 

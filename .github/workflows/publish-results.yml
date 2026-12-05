@@ -1,8 +1,8 @@
 # Builds the eval results page from the run records and writes it to the dev
-# eval runs bucket. The job runs in the GitHub Environment `dev`, whose branch
-# policy admits only `dev` and which holds the variables `GCP_WIF_PROVIDER`,
-# `EVALS_RUNNER_SERVICE_ACCOUNT` and `EVAL_RESULTS_BUCKET`. The service
-# account's Workload Identity binding in dfo-infra
+# eval runs bucket. The job runs in the GitHub Environment `dev`, which needs a
+# deployment branch policy admitting only `dev` and the variables
+# `GCP_WIF_PROVIDER`, `EVALS_RUNNER_SERVICE_ACCOUNT` and `EVAL_RESULTS_BUCKET`.
+# The service account's Workload Identity binding in dfo-infra
 # (infra/dfo-dev/apis/eval_runs.tf) admits only this repository's `dev` ref.
 name: Publish eval results
 
