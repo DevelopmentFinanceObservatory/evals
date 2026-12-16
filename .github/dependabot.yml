@@ -1,0 +1,46 @@
+# Weekly updates, grouped per ecosystem into minor-and-patch and major pull
+# requests for version updates; uv also has a group for security updates. The
+# seven-day cooldown is longer than the three-day `exclude-newer` window in
+# pyproject.toml, so uv accepts every version a version update proposes.
+# Security updates skip the cooldown; CONTRIBUTING.md, "Dependencies", covers
+# a fix younger than the window.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions-minor-and-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
+      github-actions-major:
+        applies-to: version-updates
+        update-types: [major]
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      uv-minor-and-patch:
+        applies-to: version-updates
+        update-types: [minor, patch]
+        patterns: ["*"]
+      uv-major:
+        applies-to: version-updates
+        update-types: [major]
+        patterns: ["*"]
+      uv-security:
+        applies-to: security-updates
+        patterns: ["*"]
+    ignore:
+      # uv-build is the build backend; its requirement caps are widened by hand,
+      # because each release would otherwise open one ungrouped PR per project.
+      - dependency-name: uv-build

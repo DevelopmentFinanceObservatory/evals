@@ -44,8 +44,8 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'edited' && !github.event.changes.base && '-metadata' || '' }}
   cancel-in-progress: true
 
-# `just check` covers the lint and test jobs below. Keep the two in sync if
-# either changes.
+# `just check` covers the lint, test and workflow-lint jobs below. Keep the
+# two in sync if either changes.
 jobs:
   lint:
     # Runs ruff and ty together, so the single `lint` check fails on a type
@@ -57,10 +57,12 @@ jobs:
     env:
       UV_FROZEN: "1"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -101,10 +103,12 @@ jobs:
       matrix:
         python-version: ["3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           enable-cache: true
           cache-dependency-glob: uv.lock
@@ -126,10 +130,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v9.0.0
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
       - name: Set up Python 3.12
         run: uv python install 3.12
@@ -139,3 +145,43 @@ jobs:
 
       - name: Test
         run: uv run --no-sync pytest
+
+  # actionlint runs by image digest and zizmor by release, the versions
+  # `just workflow-lint` runs. zizmor runs offline, so the gate depends on no
+  # outside advisory data. Dependabot reads neither pin, so bump both here and
+  # in the justfile by hand.
+  workflow-lint:
+    # `edited` also fires on closed PRs, which need no checks.
+    if: github.event.pull_request.draft != true && github.event.pull_request.state != 'closed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint
+        run: >-
+          docker run --rm --volume "$PWD:/repo" --workdir /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+
+      - name: zizmor
+        run: pipx run --spec zizmor==1.33.1 zizmor --offline .github
+
+  # The one check a branch ruleset needs to require, so a renamed or added
+  # matrix entry needs no ruleset change. A skipped required check counts as
+  # passed, so this job runs whenever the others could, and fails when any job
+  # it needs failed, was cancelled or was skipped.
+  ci:
+    if: always() && github.event.pull_request.draft != true && github.event.pull_request.state != 'closed'
+    needs: [lint, test, test-lowest, workflow-lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Every job passed
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          jq -e 'all(. == "success")' <<< "$RESULTS"
