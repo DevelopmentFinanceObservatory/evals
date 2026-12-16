@@ -10,8 +10,9 @@ from dfo_evals import page as page_module
 from dfo_evals.page import (
     CHANGED_HEADING,
     CORPUS_CHANGED,
+    EVAL_CHANGED,
+    EVAL_UNKNOWN,
     FLAKY_HEADING,
-    HEADLINE_CHANGED,
     HISTORY_LIMIT,
     MINUS_SIGN,
     NO_PREVIOUS,
@@ -33,6 +34,7 @@ from dfo_evals.records import (
     Verdict,
     write_run,
 )
+from dfo_evals.summary import HEADLINE_CHANGED
 
 STARTED_AT = datetime(2026, 11, 1, 2, 0, tzinfo=UTC)
 HEADLINES = {"apis-search": "answer"}
@@ -71,6 +73,7 @@ def save_run(
     suite: str = "apis-search",
     dataset_digest: str = "sha256:dataset",
     headline_check: str | None = None,
+    environment: dict[str, str] | None = None,
 ) -> None:
     """Write a run on day ``day`` with one case per entry in ``passes[tag]``.
 
@@ -90,6 +93,7 @@ def save_run(
         suite=suite,
         dataset_digest=dataset_digest,
         headline_check=headline_check,
+        environment=environment,
     )
 
 
@@ -102,6 +106,7 @@ def save_results(
     dataset_digest: str = "sha256:dataset",
     headline_check: str | None = None,
     revision: str | None = None,
+    environment: dict[str, str] | None = None,
 ) -> None:
     """Write a run of ``results`` on day ``day``, at revision ``rev<day>`` by default."""
     manifest = RunManifest(
@@ -110,7 +115,7 @@ def save_results(
         started_at=STARTED_AT + timedelta(days=day),
         finished_at=None,
         revision=revision or f"rev{day}",
-        environment={},
+        environment=environment or {},
         dataset_digest=dataset_digest,
         headline_check=headline_check or HEADLINES.get(suite),
     )
@@ -483,11 +488,12 @@ def test_the_footer_says_how_a_change_is_taken(two_runs: Path) -> None:
     page = build_page(root=two_runs).html
 
     assert (
-        "shown only when both runs used the same headline check. It compares the trials both "
-        "runs scored on the same input"
+        "against the previous run of the same suite and tier, shown only when both runs used "
+        "the same headline check and the same skip_cache and sampling values; a value one run "
+        "records and the other does not counts as a change."
     ) in page
     assert "exact McNemar p-value" in page
-    assert "the same headline check, the same corpus and the same input for the case" in page
+    assert "the same scoring rule, the same corpus and the same input for the case" in page
 
 
 def test_a_run_that_cannot_be_opened_is_listed_and_every_other_run_is_shown(
@@ -720,3 +726,153 @@ def test_a_p_value_at_the_threshold_shows_enough_digits_to_match_its_colour() ->
     # A p equal to the level is not significant, uncoloured, and shown as the level.
     assert page_module.format_p(0.05) == "0.050"
     assert page_module.format_p(0.029) == "0.029"
+
+
+def section(page: str, heading: str) -> str:
+    """Return the markup of the section headed ``heading``."""
+    start = page.index(f">{heading}</h2>")
+    return page[start : page.index("</section>", start)]
+
+
+def test_each_tier_gets_a_section_and_is_compared_only_with_its_own_runs(tmp_path: Path) -> None:
+    core, full = {"tier": "core"}, {"tier": "full"}
+    save_run(tmp_path, day=1, passes={DAC: [True, True]}, environment=core)
+    save_run(tmp_path, day=2, passes={DAC: [False, False, False, False]}, environment=full)
+    save_run(tmp_path, day=3, passes={DAC: [True, False]}, environment=core)
+
+    page = build_page(root=tmp_path).html
+
+    core_section = section(page, "apis-search (core tier)")
+    assert "Latest run <code>night-003</code>" in core_section
+    assert "night-002" not in core_section
+    assert group_row(core_section, "All cases")[:2] == ["2", "50.0%"]
+    assert history_row(core_section, "night-003")[2:4] == ["50.0%", f"{MINUS_SIGN}50.0 pp"]
+    full_section = section(page, "apis-search (full tier)")
+    assert "Latest run <code>night-002</code>" in full_section
+    assert group_row(full_section, "All cases")[2] == NO_PREVIOUS
+    assert 'id="suite-apis-search~tier-core"' in page
+    assert page.index("(core tier)") < page.index("(full tier)")
+
+
+def test_runs_that_name_no_tier_keep_the_suite_s_plain_section(tmp_path: Path) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True]})
+    save_run(tmp_path, day=2, passes={DAC: [True]}, environment={"tier": "core"})
+
+    page = build_page(root=tmp_path).html
+
+    assert 'id="suite-apis-search">apis-search (no tier)</h2>' in page
+    assert "Latest run <code>night-001</code>" in section(page, "apis-search (no tier)")
+    assert page.index("(core tier)") < page.index("(no tier)")
+    assert group_row(section(page, "apis-search (core tier)"), "All cases")[2] == NO_PREVIOUS
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "reason"),
+    [
+        ({"skip_cache": "false"}, {"skip_cache": "true"}, "skip_cache changed"),
+        ({}, {"sampling": "max-3"}, "sampling changed"),
+    ],
+    ids=["skip_cache", "a key only one run sets"],
+)
+def test_a_change_of_scoring_setting_is_named_and_no_change_is_taken(
+    tmp_path: Path, before: dict[str, str], after: dict[str, str], reason: str
+) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True, True]}, environment=before)
+    save_run(tmp_path, day=2, passes={DAC: [True, False]}, environment=after)
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2] == reason
+    assert history_row(page, "night-002")[3:7] == [reason, "n/a", "n/a", "n/a"]
+    assert CHANGED_HEADING not in page
+
+
+def test_settings_outside_the_scoring_keys_leave_runs_comparable(tmp_path: Path) -> None:
+    save_run(
+        tmp_path, day=1, passes={DAC: [True, True]}, environment={"url": "a", "usage_posts": "3"}
+    )
+    save_run(
+        tmp_path, day=2, passes={DAC: [True, False]}, environment={"url": "b", "usage_posts": "9"}
+    )
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2] == f"{MINUS_SIGN}50.0 pp"
+
+
+@pytest.mark.parametrize(
+    "sections",
+    [
+        [("s", "a/b"), ("s", "a_2f_b")],
+        [("s", " "), ("s", "_20_")],
+        [("a", "b"), ("a--tier-b", "")],
+        [("s", "c\u00f6re"), ("s", "core tier")],
+    ],
+    ids=["an escape spelt out", "a space", "a suite named like a tier", "non-ascii"],
+)
+def test_every_section_s_heading_id_is_its_own(
+    tmp_path: Path, sections: list[tuple[str, str]]
+) -> None:
+    for day, (suite, tier) in enumerate(sections, start=1):
+        save_run(tmp_path, day=day, passes={DAC: [True]}, suite=suite, environment={"tier": tier})
+
+    page = build_page(root=tmp_path).html
+
+    ids = re.findall(r'<h2 id="([^"]+)">', page)
+    assert len(ids) == len(set(ids)) == len(sections)
+    assert all(re.fullmatch(r"[A-Za-z0-9_~-]+", section_id) for section_id in ids)
+
+
+def test_a_change_of_eval_code_is_noted_and_the_change_still_taken(tmp_path: Path) -> None:
+    save_run(tmp_path, day=1, passes={DAC: [True, True]}, environment={"eval_commit": "abc"})
+    save_run(tmp_path, day=2, passes={DAC: [True, False]}, environment={"eval_commit": "def"})
+
+    page = build_page(root=tmp_path).html
+
+    assert group_row(page, "All cases")[2] == f"{MINUS_SIGN}50.0 pp"
+    assert EVAL_CHANGED in history_row(page, "night-002")[-1]
+    assert CHANGED_HEADING in page
+
+
+def test_runs_never_scored_by_one_rule_say_no_flips_are_counted(tmp_path: Path) -> None:
+    for day, sampling in enumerate(["a", "b", "c"], start=1):
+        save_run(
+            tmp_path, day=day, passes={DAC: [day % 2 == 0]}, environment={"sampling": sampling}
+        )
+
+    page = build_page(root=tmp_path).html
+
+    assert "No two consecutive runs in the last 3 runs were scored by the same rule" in page
+    assert "No case changed result" not in page
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("unknown", "unknown"),
+        ("abc+dirty", "abc+dirty"),
+        ("abc", "unknown"),
+        ("unknown", "abc"),
+        (None, "abc"),
+        ("abc", None),
+    ],
+    ids=[
+        "both unknown",
+        "the same uncommitted changes",
+        "the later unknown",
+        "the earlier unknown",
+        "the earlier records none",
+        "the later records none",
+    ],
+)
+def test_eval_code_with_no_clean_commit_is_noted_as_unknown(
+    tmp_path: Path, before: str | None, after: str | None
+) -> None:
+    for day, commit in enumerate([before, after], start=1):
+        environment = {} if commit is None else {"eval_commit": commit}
+        save_run(tmp_path, day=day, passes={DAC: [True]}, environment=environment)
+
+    notes = history_row(build_page(root=tmp_path).html, "night-002")[-1]
+
+    assert EVAL_UNKNOWN in notes
+    assert EVAL_CHANGED not in notes

@@ -690,3 +690,22 @@ def test_a_flip_across_a_corpus_change_does_not_count() -> None:
     )
 
     assert flaky_trials([first, second, third]) == ()
+
+
+@pytest.mark.parametrize("key", ["skip_cache", "sampling"])
+def test_a_flip_across_a_scoring_setting_change_does_not_count(key: str) -> None:
+    first, second, third = (
+        run_of({"a": True}, day=1),
+        run_of({"a": False}, day=2),
+        run_of({"a": True}, day=3),
+    )
+    third = RunSummary(
+        manifest=third.manifest.model_copy(update={"environment": {key: "changed"}}),
+        trials_per_case=third.trials_per_case,
+        all_cases=third.all_cases,
+        by_tag=third.by_tag,
+        input_digests=third.input_digests,
+        tags=third.tags,
+    )
+
+    assert flaky_trials([first, second, third]) == ()

@@ -1,8 +1,10 @@
 """Build one static HTML page showing how each suite is doing over time.
 
 Run as ``python -m dfo_evals.page --root runs --out site/index.html``. Each run is
-scored by the headline check its manifest names. The page holds no generated-at time,
-so the same runs always build the same bytes.
+scored by the headline check its manifest names. A suite whose runs name a tier in
+their environment (``summary.TIER_KEY``) gets one section per tier, so each run is
+compared only with runs that took the same case set. The page holds no generated-at
+time, so the same runs always build the same bytes.
 """
 
 import argparse
@@ -12,15 +14,19 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import escape
+from itertools import pairwise
 from operator import attrgetter
 from pathlib import Path
 from typing import Final
 
 from dfo_evals.records import RecordSchemaError, iter_runs, read_run
 from dfo_evals.summary import (
+    EVAL_COMMIT_KEY,
     MIN_TESTABLE_FLIPS,
     PERCENT_DECIMALS,
+    SCORING_ENVIRONMENT_KEYS,
     SIGNIFICANCE_LEVEL,
+    TIER_KEY,
     GroupSummary,
     RunSummary,
     SharedChange,
@@ -29,6 +35,7 @@ from dfo_evals.summary import (
     chronological,
     display_percent,
     flaky_trials,
+    scoring_change,
     shared_change,
     summarise_run,
 )
@@ -47,9 +54,16 @@ CORPUS_CHANGED: Final = "corpus changed"
 # A run note: the previous run tested the same revision, so the change is noise or a
 # change outside the code (data, model, corpus).
 SAME_REVISION: Final = "same revision as the previous run"
-# A change cell whose previous run named another headline check, so its trials passed
-# by another rule.
-HEADLINE_CHANGED: Final = "headline changed"
+# A run note: the previous run ran the eval from other code, so flips can come from it.
+EVAL_CHANGED: Final = "eval code changed"
+# A run note: a run names no clean commit of its eval code (none while the other run
+# names one, "unknown", or a commit with uncommitted changes), so whether the eval code
+# changed is unknown.
+EVAL_UNKNOWN: Final = "eval code unknown"
+_UNKNOWN_COMMIT: Final = "unknown"
+_DIRTY_SUFFIX: Final = "+dirty"
+# The heading suffix of a suite's runs that name no tier, beside sections that do.
+NO_TIER: Final = "no tier"
 # A change cell whose group shares no scored (case_id, trial) pair with the previous run.
 NO_SHARED_TRIALS: Final = "no trials scored in both on the same input"
 # Follows a change taken over only some of either run's scored trials.
@@ -78,6 +92,7 @@ DISTRIBUTION_SEPARATOR: Final = " \N{MIDDLE DOT} "
 # except the notes column at the end.
 _HISTORY_TEXT_COLUMNS: Final = 3
 _CHANGE_HEADERS: Final = ("Newly failing", "Newly passing", "p")
+_SCORING_KEYS_TEXT: Final = " and ".join(SCORING_ENVIRONMENT_KEYS)
 _NUM_CLASS: Final = ' class="num"'
 
 _CSS: Final = """
@@ -160,7 +175,7 @@ def build_page(*, root: Path) -> Page:
         ValueError: The root holds no readable runs.
         FileNotFoundError: The root does not exist.
     """
-    by_suite: defaultdict[str, list[RunSummary]] = defaultdict(list)
+    by_suite: defaultdict[tuple[str, str], list[RunSummary]] = defaultdict(list)
     unreadable: list[str] = []
     for run_dir in iter_runs(root=root):
         try:
@@ -170,18 +185,26 @@ def build_page(*, root: Path) -> Page:
             logger.warning("left out unreadable run %s (%s)", name, type(error).__name__)
             unreadable.append(name)
             continue
-        by_suite[run.manifest.suite].append(summarise_run(run=run))
+        tier = run.manifest.environment.get(TIER_KEY, "")
+        by_suite[run.manifest.suite, tier].append(summarise_run(run=run))
     if not by_suite:
         raise ValueError(f"no readable runs under {root}; unreadable: {unreadable}")
     logger.info(
         "read %d runs across %d suites",
         sum(len(runs) for runs in by_suite.values()),
-        len(by_suite),
+        len({suite for suite, _ in by_suite}),
     )
 
+    tiered = {suite for suite, tier in by_suite if tier}
+    # A suite's tiers in order, then its runs that name none, which stop once it names tiers.
     sections = [
-        _suite_section(suite=suite, runs=chronological(by_suite[suite]))
-        for suite in sorted(by_suite)
+        _suite_section(
+            suite=suite,
+            tier=tier,
+            runs=chronological(by_suite[suite, tier]),
+            beside_tiers=suite in tiered,
+        )
+        for suite, tier in sorted(by_suite, key=lambda key: (key[0], not key[1], key[1]))
     ]
     if unreadable:
         sections.append(_unreadable_section(unreadable))
@@ -230,8 +253,15 @@ def format_time(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat(timespec="minutes")
 
 
-def _suite_section(*, suite: str, runs: Sequence[RunSummary]) -> str:
-    """Render one suite: latest run, group table and history."""
+def _suite_section(*, suite: str, tier: str, runs: Sequence[RunSummary], beside_tiers: bool) -> str:
+    """Render one suite's runs of one tier, or its runs that name none when ``tier`` is
+    empty, headed as such when ``beside_tiers``: latest run, group table and history."""
+    section_id = _suite_id(suite, tier)
+    heading = suite
+    if tier:
+        heading = f"{suite} ({tier} tier)"
+    elif beside_tiers:
+        heading = f"{suite} ({NO_TIER})"
     latest = runs[-1]
     previous = runs[-2] if len(runs) > 1 else None
     manifest = latest.manifest
@@ -243,17 +273,17 @@ def _suite_section(*, suite: str, runs: Sequence[RunSummary]) -> str:
     )
     return "\n".join(
         (
-            f'<section aria-labelledby="{_suite_id(suite)}">',
-            f'<h2 id="{_suite_id(suite)}">{escape(suite)}</h2>',
+            f'<section aria-labelledby="{section_id}">',
+            f'<h2 id="{section_id}">{escape(heading)}</h2>',
             '<p class="meta">Latest run <code>'
             f"{escape(manifest.run_id)}</code>, started {escape(format_time(manifest.started_at))}"
             f", revision <code>{escape(manifest.revision)}</code>"
             f"{_meta_notes(latest, previous)}.</p>",
             f'<p class="note">In the latest run a trial passes when {scoring}. Excluded trials are grader, '
             "infra or reference faults and do not count towards scores.</p>",
-            _groups_table(suite=suite, latest=latest, previous=previous),
+            _groups_table(suite=heading, latest=latest, previous=previous),
             _changed_section(latest=latest, previous=previous),
-            _history_table(suite=suite, runs=runs),
+            _history_table(suite=heading, runs=runs),
             _flaky_section(runs=runs[-HISTORY_LIMIT:]),
             "</section>",
         )
@@ -363,9 +393,32 @@ def _run_notes(run: RunSummary, previous: RunSummary | None) -> list[str]:
             f"{CORPUS_CHANGED}: {len(now - before)} added, {len(before - now)} removed, "
             f"{len(changed)} with a new input"
         )
+    eval_note = _eval_note(
+        run.manifest.environment.get(EVAL_COMMIT_KEY),
+        previous.manifest.environment.get(EVAL_COMMIT_KEY),
+    )
+    if eval_note:
+        notes.append(eval_note)
     if run.manifest.revision == previous.manifest.revision:
         notes.append(SAME_REVISION)
     return notes
+
+
+def _eval_note(now: str | None, before: str | None) -> str | None:
+    """Note a change of eval code between two runs' commits: unknown when either names no
+    clean commit (none, ``"unknown"`` or uncommitted changes) and the other names one,
+    changed when two clean commits differ, and None when they match or neither run
+    records one."""
+    if now is None and before is None:
+        return None
+    if not (_clean_commit(now) and _clean_commit(before)):
+        return EVAL_UNKNOWN
+    return EVAL_CHANGED if now != before else None
+
+
+def _clean_commit(commit: str | None) -> bool:
+    """Whether a run's eval commit names one commit with no uncommitted changes."""
+    return commit is not None and commit != _UNKNOWN_COMMIT and not commit.endswith(_DIRTY_SUFFIX)
 
 
 def _corpus_changed(run: RunSummary, previous: RunSummary | None) -> bool:
@@ -468,6 +521,13 @@ def _flaky_section(*, runs: Sequence[RunSummary]) -> str:
     """List trials that changed result more than once across the shown runs."""
     flaky = flaky_trials(runs)
     shown = f"the last {len(runs)} runs" if len(runs) > 1 else "1 run"
+    if len(runs) > 1 and all(
+        scoring_change(run, before) is not None for before, run in pairwise(runs)
+    ):
+        return (
+            f'<p class="note">No two consecutive runs in {shown} were scored by the same '
+            "rule, so no flips are counted.</p>"
+        )
     if not flaky:
         return f'<p class="note">No case changed result more than once in {shown}.</p>'
     latest = runs[-1]
@@ -548,15 +608,13 @@ def _num(text: str) -> str:
 def _incomparable(run: RunSummary, previous: RunSummary | None) -> str | None:
     """Say why a run's rates cannot be compared with the run before it, or None.
 
-    Runs scored by different headline checks pass trials by different rules. A change of
+    Runs scored by another rule (``summary.scoring_change``) are not compared. A change of
     corpus is no reason: the change is taken over the cases both runs scored on the same
     input, and the run notes name the corpus change.
     """
     if previous is None:
         return None
-    if run.manifest.headline_check != previous.manifest.headline_check:
-        return HEADLINE_CHANGED
-    return None
+    return scoring_change(run, previous)
 
 
 def _change_cells(
@@ -622,9 +680,20 @@ def _format_distribution(distribution: tuple[int, ...] | None) -> str:
     )
 
 
-def _suite_id(suite: str) -> str:
-    """Return the element id for a suite heading; suite names are safe directory names."""
-    return escape(f"suite-{suite}")
+def _suite_id(suite: str, tier: str) -> str:
+    """Return the element id for a suite and tier heading.
+
+    Suite names are safe directory names, which never hold ``~``, so ``~`` parts a suite
+    from its tier. A tier is any text: each character outside ``[A-Za-z0-9-]``, ``_``
+    included, becomes ``_<hex code point>_``, so different tiers give different ids.
+    """
+    if not tier:
+        return escape(f"suite-{suite}")
+    safe = "".join(
+        char if char.isascii() and (char.isalnum() or char == "-") else f"_{ord(char):x}_"
+        for char in tier
+    )
+    return escape(f"suite-{suite}~tier-{safe}")
 
 
 def _document(body: str) -> str:
@@ -645,8 +714,11 @@ def _document(body: str) -> str:
             body,
             "</main>",
             "<footer><p>Success rate is passes over scored trials. Change is in percentage "
-            "points against the previous run of the same suite, shown only when both runs used "
-            "the same headline check. It compares the trials both runs scored on the same input, "
+            "points against the previous run of the same suite and tier, shown only when both "
+            f"runs used the same headline check and the same {_SCORING_KEYS_TEXT} values; a "
+            "value one run records and the other does not counts as a change. A note says when "
+            f"the eval code changed ({EVAL_COMMIT_KEY}), or when either run names no clean "
+            "commit of it, and the change is still taken. It compares the trials both runs scored on the same input, "
             "and says how many trials that is when either run scored others. Newly failing and "
             "newly passing count those trials that flipped each way, and p is the exact McNemar "
             "p-value of the two counts: the chance of a split at least this uneven if nothing "
@@ -657,7 +729,7 @@ def _document(body: str) -> str:
             "unchanged, since the record holds no digest of a case's expectations. A few "
             "flips each way between runs is normal noise; flaky cases are those that flipped "
             "more than once in the runs shown, counting only flips between consecutive runs with the same "
-            "headline check, the same corpus and the same input for the case. "
+            "scoring rule, the same corpus and the same input for the case. "
             "Tags can overlap, so group rows need not add up to All cases.</p></footer>",
             "</body>",
             "</html>",
