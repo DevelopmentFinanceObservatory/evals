@@ -44,6 +44,19 @@ PERCENT_DECIMALS: Final = 1
 _SINGLE_TRIAL: Final = 1
 SIGNIFICANCE_LEVEL: Final = 0.05
 """A paired change is called a change only when its McNemar p-value is below this."""
+# Manifest environment keys that change what a run samples, so two runs that differ in
+# any of them are not compared. A key no run sets compares equal; a key one run sets and
+# the other does not is a change.
+SCORING_ENVIRONMENT_KEYS: Final = ("skip_cache", "sampling")
+# Manifest environment key naming the commit of the code that ran the eval. A change is a
+# run note, not a reason to refuse the comparison: a suite's runner can record the commit
+# of its whole repository, which changes almost every run.
+EVAL_COMMIT_KEY: Final = "eval_commit"
+# Manifest environment key naming the case set a run of its suite took, such as a core
+# or a full tier. Runs of different tiers are shown and compared apart.
+TIER_KEY: Final = "tier"
+# The reason two runs scored by different headline checks are not compared.
+HEADLINE_CHANGED: Final = "headline changed"
 
 
 class TrialOutcome(StrEnum):
@@ -582,7 +595,7 @@ def flaky_trials(
     """Trials whose result changed at least ``min_flips`` times across ``runs``.
 
     A flip counts between two consecutive runs that both scored the trial, under the
-    same headline check, on the same corpus and input. A trial that flips once has most likely
+    same scoring rule (``scoring_change``), on the same corpus and input. A trial that flips once has most likely
     changed for good; one that flips back and forth is noise the paired counts carry.
 
     Args:
@@ -616,11 +629,29 @@ def flaky_trials(
     return tuple(sorted(found, key=lambda t: (-t.flips, t.case_id, t.trial)))
 
 
+def scoring_change(current: RunSummary, previous: RunSummary) -> str | None:
+    """Say what changed the rule two runs were scored by, or None when it is the same.
+
+    Runs scored by different headline checks pass trials by different rules, and runs
+    whose ``SCORING_ENVIRONMENT_KEYS`` differ, a key one run sets and the other does not
+    included, sampled or graded the system differently.
+
+    Returns:
+        ``HEADLINE_CHANGED``, or ``"<key> changed"`` for the first key that differs.
+    """
+    if current.manifest.headline_check != previous.manifest.headline_check:
+        return HEADLINE_CHANGED
+    for key in SCORING_ENVIRONMENT_KEYS:
+        if current.manifest.environment.get(key) != previous.manifest.environment.get(key):
+            return f"{key} changed"
+    return None
+
+
 def _comparable(current: RunSummary, previous: RunSummary, *, case_id: str) -> bool:
-    """Whether a case's results in two runs pair: same headline check, same corpus, same
+    """Whether a case's results in two runs pair: same scoring rule, same corpus, same
     input. A corpus change can edit a case's expectations, which no per-case digest shows."""
     return (
-        current.manifest.headline_check == previous.manifest.headline_check
+        scoring_change(current, previous) is None
         and current.manifest.dataset_digest == previous.manifest.dataset_digest
         and current.input_digests.get(case_id) == previous.input_digests.get(case_id)
     )
